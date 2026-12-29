@@ -9,6 +9,17 @@ pub async fn create_companion(
     campaign_id: &str,
     data: &serde_json::Value,
 ) -> Result<Companion> {
+    let mut tx = pool.begin().await?;
+    let value = create_companion_on(&mut *tx, campaign_id, data).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn create_companion_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+    data: &serde_json::Value,
+) -> Result<Companion> {
     let id = Uuid::new_v4().to_string();
 
     sqlx::query(
@@ -35,29 +46,50 @@ pub async fn create_companion(
     .bind(data["damage_type"].as_str().unwrap_or("slashing"))
     .bind(data["location_id"].as_str())
     .bind(data["notes"].as_str())
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    get_companion(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("Companion not found after creation"))
+    get_companion_on(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("Companion not found after creation"))
 }
 
 pub async fn get_companion(pool: &SqlitePool, id: &str) -> Result<Option<Companion>> {
+    let mut tx = pool.begin().await?;
+    let value = get_companion_on(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_companion_on(pool: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<Companion>> {
     Ok(sqlx::query_as::<_, Companion>("SELECT * FROM companions WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?)
 }
 
 pub async fn get_active_companions(pool: &SqlitePool, campaign_id: &str) -> Result<Vec<Companion>> {
+    let mut tx = pool.begin().await?;
+    let value = get_active_companions_on(&mut *tx, campaign_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_active_companions_on(pool: &mut sqlx::SqliteConnection, campaign_id: &str) -> Result<Vec<Companion>> {
     Ok(sqlx::query_as::<_, Companion>(
         "SELECT * FROM companions WHERE campaign_id = ? AND is_active = 1"
     )
     .bind(campaign_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }
 
 pub async fn update_companion(pool: &SqlitePool, id: &str, data: &serde_json::Value) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = update_companion_on(&mut *tx, id, data).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_companion_on(pool: &mut sqlx::SqliteConnection, id: &str, data: &serde_json::Value) -> Result<()> {
     sqlx::query(
         "UPDATE companions SET
             disposition = COALESCE(?, disposition),
@@ -72,7 +104,7 @@ pub async fn update_companion(pool: &SqlitePool, id: &str, data: &serde_json::Va
     .bind(data["is_active"].as_bool())
     .bind(data["notes"].as_str())
     .bind(id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
     Ok(())

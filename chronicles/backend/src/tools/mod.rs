@@ -17,7 +17,11 @@ fn exploration_tools() -> Vec<Value> {
     tools.extend(world_query_tools());
     tools.extend(world_write_tools());
     tools.extend(world_mutation_tools());
-    tools.extend(item_tools());
+    let items=item_tools();
+    if let Some(create)=items.iter().find(|t|t["function"]["name"]=="create_item"){
+        let mut grant=create.clone();grant["function"]["name"]=json!("grant_item");grant["function"]["description"]=json!("Atomically create and transfer a newly acquired item to the player. Use for confirmed acquisitions instead of separate create/give calls.");tools.push(grant);
+    }
+    tools.extend(items);
     tools.extend(companion_query_tools());
     tools.extend(time_tools());
     tools.extend(session_tools());
@@ -58,6 +62,11 @@ pub fn narrative_tools() -> Vec<Value>{
         tool("update_thread","Create or update a named quest or unresolved narrative thread.",json!({"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["open","resolved","failed"]}},"required":["title","description","status"]})),
         tool("schedule_development","Schedule a plausible future off-screen world development for a campaign day. The future event is a plan, not yet canon.",json!({"type":"object","properties":{"due_day":{"type":"integer"},"description":{"type":"string"}},"required":["due_day","description"]})),
         tool("surface_development","Mark a due development from context as surfaced after incorporating it into the scene. Use the exact ID.",json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
+        tool("define_world_actor","Register an established NPC or faction with an autonomous goal. Its outcome becomes canon after duration days if sufficient resources remain. Never prescribe player actions or irreversible player effects.",json!({"type":"object","properties":{"kind":{"type":"string","enum":["npc","faction"]},"name":{"type":"string"},"npc_id":{"type":"string"},"goal":{"type":"string"},"outcome":{"type":"string"},"duration_days":{"type":"integer"},"resources":{"type":"integer"},"daily_cost":{"type":"integer"}},"required":["kind","name","goal","outcome","duration_days","resources","daily_cost"]})),
+        tool("revise_world_goal","Revise a known actor's goal after an actual world change or player intervention. Resets progress; pause if the goal is blocked.",json!({"type":"object","properties":{"actor_id":{"type":"string"},"goal":{"type":"string"},"outcome":{"type":"string"},"duration_days":{"type":"integer"},"resources":{"type":"integer"},"daily_cost":{"type":"integer"},"status":{"type":"string","enum":["active","paused"]}},"required":["actor_id","goal","outcome","duration_days","resources","daily_cost","status"]})),
+        tool("set_faction_relation","Set a relationship between two simulated factions. Negative means allied, positive means hostile, zero neutral.",json!({"type":"object","properties":{"actor_a":{"type":"string"},"actor_b":{"type":"string"},"tension":{"type":"integer"}},"required":["actor_a","actor_b","tension"]})),
+        tool("cancel_development","Cancel a future scheduled development if changed world circumstances invalidate it.",json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
+        tool("apply_check_effect","Persist an established, mechanically justified temporary effect on future checks. Not for speculative bonuses. target is all, an exact skill, ability abbreviation, or saving_throw; expires_day is inclusive; remaining_uses is optional.",json!({"type":"object","properties":{"label":{"type":"string"},"target":{"type":"string"},"kind":{"type":"string","enum":["advantage","disadvantage","flat","bonus_d4","penalty_d4"]},"value":{"type":"integer"},"expires_day":{"type":"integer"},"remaining_uses":{"type":"integer"}},"required":["label","target","kind"]})),
     ]
 }
 
@@ -691,7 +700,8 @@ pub fn request_roll_tool() -> Value {
                 "die": { "type": "string", "enum": ["d20"] },
                 "skill": { "type": "string", "description": "e.g. 'Perception', 'Stealth', 'Constitution saving throw'" },
                 "dc": { "type": "integer", "description": "Difficulty class" },
-                "reason": { "type": "string", "description": "Brief narrative reason for the roll" }
+                "reason": { "type": "string", "description": "Brief narrative reason for the roll" },
+                "mode": { "type": "string", "enum": ["normal","advantage","disadvantage"], "description":"Situational effect only; engine applies persisted effects." }
             },
             "required": ["die", "skill", "dc", "reason"]
         })

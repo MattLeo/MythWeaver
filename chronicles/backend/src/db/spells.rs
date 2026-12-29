@@ -691,11 +691,18 @@ pub async fn expend_spell_slot(
 
 /// Restore all spell slots (long rest).
 pub async fn restore_all_spell_slots(pool: &SqlitePool, player_id: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = restore_all_spell_slots_on(&mut *tx, player_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn restore_all_spell_slots_on(pool: &mut sqlx::SqliteConnection, player_id: &str) -> Result<()> {
     sqlx::query!(
         "UPDATE spell_slots SET current_slots = max_slots WHERE player_id = ?",
         player_id
     )
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
     Ok(())
 }
@@ -764,17 +771,24 @@ pub async fn set_concentration(
 }
 
 pub async fn drop_concentration(pool: &SqlitePool, player_id: &str) -> Result<Option<String>> {
+    let mut tx = pool.begin().await?;
+    let value = drop_concentration_on(&mut *tx, player_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn drop_concentration_on(pool: &mut sqlx::SqliteConnection, player_id: &str) -> Result<Option<String>> {
     let existing = sqlx::query!(
         "SELECT spell_name FROM concentration WHERE player_id = ?",
         player_id
     )
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?;
 
     let name = existing.map(|r| r.spell_name);
 
     sqlx::query!("DELETE FROM concentration WHERE player_id = ?", player_id)
-        .execute(pool)
+        .execute(&mut *pool)
         .await?;
 
     Ok(name)

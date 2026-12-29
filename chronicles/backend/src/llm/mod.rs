@@ -8,6 +8,9 @@ pub mod prompt;
 pub mod turns;
 pub mod memory;
 pub mod dice;
+pub mod embeddings;
+pub mod simulation;
+pub mod planner;
 
 #[derive(Clone)]
 enum Provider { Anthropic, Compatible { url: String } }

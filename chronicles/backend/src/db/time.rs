@@ -21,11 +21,18 @@ pub async fn init_campaign_time(pool: &SqlitePool, campaign_id: &str) -> Result<
 }
 
 pub async fn get_campaign_time(pool: &SqlitePool, campaign_id: &str) -> Result<Option<CampaignTime>> {
+    let mut tx = pool.begin().await?;
+    let value = get_campaign_time_on(&mut *tx, campaign_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_campaign_time_on(pool: &mut sqlx::SqliteConnection, campaign_id: &str) -> Result<Option<CampaignTime>> {
     Ok(sqlx::query_as::<_, CampaignTime>(
         "SELECT * FROM campaign_time WHERE campaign_id = ?"
     )
     .bind(campaign_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?)
 }
 
@@ -35,7 +42,19 @@ pub async fn advance_time(
     steps: i64,
     reason: &str,
 ) -> Result<CampaignTime> {
-    let current = get_campaign_time(pool, campaign_id).await?
+    let mut tx = pool.begin().await?;
+    let value = advance_time_on(&mut *tx, campaign_id, steps, reason).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn advance_time_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+    steps: i64,
+    reason: &str,
+) -> Result<CampaignTime> {
+    let current = get_campaign_time_on(pool, campaign_id).await?
         .ok_or_else(|| anyhow::anyhow!("No time record for campaign"))?;
 
     let time_of_day_order = [
@@ -76,10 +95,10 @@ pub async fn advance_time(
     .bind(new_day)
     .bind(new_season)
     .bind(campaign_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    get_campaign_time(pool, campaign_id).await?
+    get_campaign_time_on(pool, campaign_id).await?
         .ok_or_else(|| anyhow::anyhow!("Failed to get updated time"))
 }
 
@@ -87,6 +106,20 @@ pub async fn advance_time(
 
 pub async fn create_event_table(
     pool: &SqlitePool,
+    campaign_id: &str,
+    name: &str,
+    location_type: Option<&str>,
+    trigger_type: &str,
+    trigger_chance: i64,
+) -> Result<EventTable> {
+    let mut tx = pool.begin().await?;
+    let value = create_event_table_on(&mut *tx, campaign_id, name, location_type, trigger_type, trigger_chance).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn create_event_table_on(
+    pool: &mut sqlx::SqliteConnection,
     campaign_id: &str,
     name: &str,
     location_type: Option<&str>,
@@ -105,22 +138,41 @@ pub async fn create_event_table(
     .bind(location_type)
     .bind(trigger_type)
     .bind(trigger_chance)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    get_event_table(pool, &id).await?
+    get_event_table_on(pool, &id).await?
         .ok_or_else(|| anyhow::anyhow!("Event table not found after creation"))
 }
 
 pub async fn get_event_table(pool: &SqlitePool, id: &str) -> Result<Option<EventTable>> {
+    let mut tx = pool.begin().await?;
+    let value = get_event_table_on(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_event_table_on(pool: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<EventTable>> {
     Ok(sqlx::query_as::<_, EventTable>("SELECT * FROM event_tables WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?)
 }
 
 pub async fn add_event_entry(
     pool: &SqlitePool,
+    table_id: &str,
+    campaign_id: &str,
+    data: &serde_json::Value,
+) -> Result<EventEntry> {
+    let mut tx = pool.begin().await?;
+    let value = add_event_entry_on(&mut *tx, table_id, campaign_id, data).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn add_event_entry_on(
+    pool: &mut sqlx::SqliteConnection,
     table_id: &str,
     campaign_id: &str,
     data: &serde_json::Value,
@@ -140,17 +192,24 @@ pub async fn add_event_entry(
     .bind(data["description"].as_str().unwrap_or(""))
     .bind(data["conditions"].as_str())
     .bind(data["is_repeatable"].as_bool().unwrap_or(true))
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    get_event_entry(pool, &id).await?
+    get_event_entry_on(pool, &id).await?
         .ok_or_else(|| anyhow::anyhow!("Event entry not found after creation"))
 }
 
 pub async fn get_event_entry(pool: &SqlitePool, id: &str) -> Result<Option<EventEntry>> {
+    let mut tx = pool.begin().await?;
+    let value = get_event_entry_on(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_event_entry_on(pool: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<EventEntry>> {
     Ok(sqlx::query_as::<_, EventEntry>("SELECT * FROM event_entries WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?)
 }
 
@@ -224,10 +283,20 @@ pub async fn get_event_tables(
     pool: &SqlitePool,
     campaign_id: &str,
 ) -> Result<Vec<EventTable>> {
+    let mut tx = pool.begin().await?;
+    let value = get_event_tables_on(&mut *tx, campaign_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_event_tables_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+) -> Result<Vec<EventTable>> {
     Ok(sqlx::query_as::<_, EventTable>(
         "SELECT * FROM event_tables WHERE campaign_id = ?"
     )
     .bind(campaign_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }

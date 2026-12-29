@@ -72,28 +72,49 @@ pub async fn create_player(
 }
 
 pub async fn get_player(pool: &SqlitePool, id: &str) -> Result<Option<Player>> {
+    let mut tx = pool.begin().await?;
+    let value = get_player_on(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_player_on(pool: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<Player>> {
     Ok(sqlx::query_as::<_, Player>("SELECT * FROM players WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?)
 }
 
 pub async fn get_player_by_campaign(pool: &SqlitePool, campaign_id: &str) -> Result<Option<Player>> {
+    let mut tx = pool.begin().await?;
+    let value = get_player_by_campaign_on(&mut *tx, campaign_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_player_by_campaign_on(pool: &mut sqlx::SqliteConnection, campaign_id: &str) -> Result<Option<Player>> {
     Ok(sqlx::query_as::<_, Player>(
         "SELECT * FROM players WHERE campaign_id = ? LIMIT 1"
     )
     .bind(campaign_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?)
 }
 
 pub async fn update_player_hp(pool: &SqlitePool, player_id: &str, new_hp: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = update_player_hp_on(&mut *tx, player_id, new_hp).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_player_hp_on(pool: &mut sqlx::SqliteConnection, player_id: &str, new_hp: i64) -> Result<()> {
     sqlx::query(
         "UPDATE players SET current_hp = ?, updated_at = datetime('now') WHERE id = ?"
     )
     .bind(new_hp)
     .bind(player_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
     Ok(())
 }
@@ -103,12 +124,23 @@ pub async fn update_player_location(
     player_id: &str,
     location_id: &str,
 ) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = update_player_location_on(&mut *tx, player_id, location_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_player_location_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+    location_id: &str,
+) -> Result<()> {
     sqlx::query(
         "UPDATE players SET current_location_id = ?, updated_at = datetime('now') WHERE id = ?"
     )
     .bind(location_id)
     .bind(player_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
     Ok(())
 }
@@ -125,12 +157,19 @@ pub async fn update_player_gold(pool: &SqlitePool, player_id: &str, new_gold: i6
 }
 
 pub async fn update_player_xp(pool: &SqlitePool, player_id: &str, new_xp: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = update_player_xp_on(&mut *tx, player_id, new_xp).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_player_xp_on(pool: &mut sqlx::SqliteConnection, player_id: &str, new_xp: i64) -> Result<()> {
     sqlx::query(
         "UPDATE players SET experience = ?, updated_at = datetime('now') WHERE id = ?"
     )
     .bind(new_xp)
     .bind(player_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
     Ok(())
 }
@@ -156,10 +195,24 @@ pub async fn update_currency(
     delta_sp: i64,
     delta_cp: i64,
 ) -> Result<(i64, i64, i64, i64)> {
-    let player = get_player(pool, player_id).await?
+    let mut tx = pool.begin().await?;
+    let value = update_currency_on(&mut *tx, player_id, delta_pp, delta_gp, delta_sp, delta_cp).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_currency_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+    delta_pp: i64,
+    delta_gp: i64,
+    delta_sp: i64,
+    delta_cp: i64,
+) -> Result<(i64, i64, i64, i64)> {
+    let player = get_player_on(pool, player_id).await?
         .ok_or_else(|| anyhow::anyhow!("Player not found"))?;
 
-    normalize_and_save_currency(
+    normalize_and_save_currency_on(
         pool, player_id,
         player.platinum + delta_pp,
         player.gold     + delta_gp,
@@ -170,6 +223,20 @@ pub async fn update_currency(
 
 pub async fn normalize_and_save_currency(
     pool: &SqlitePool,
+    player_id: &str,
+    pp: i64,
+    gp: i64,
+    sp: i64,
+    cp: i64,
+) -> Result<(i64, i64, i64, i64)> {
+    let mut tx = pool.begin().await?;
+    let value = normalize_and_save_currency_on(&mut *tx, player_id, pp, gp, sp, cp).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn normalize_and_save_currency_on(
+    pool: &mut sqlx::SqliteConnection,
     player_id: &str,
     pp: i64,
     gp: i64,
@@ -195,7 +262,7 @@ pub async fn normalize_and_save_currency(
     .bind(final_sp)
     .bind(final_cp)
     .bind(player_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
     Ok((final_pp, final_gp, final_sp, final_cp))
@@ -627,6 +694,20 @@ pub async fn update_death_saves(
     is_stable: bool,
     is_dead: bool,
 ) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = update_death_saves_on(&mut *tx, player_id, successes, failures, is_stable, is_dead).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_death_saves_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+    successes: i64,
+    failures: i64,
+    is_stable: bool,
+    is_dead: bool,
+) -> Result<()> {
     sqlx::query(
         "UPDATE players SET
             death_save_successes = ?, death_save_failures = ?,
@@ -639,7 +720,7 @@ pub async fn update_death_saves(
     .bind(is_stable)
     .bind(is_dead)
     .bind(player_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
     Ok(())
 }

@@ -107,7 +107,10 @@ export default function DiceRollOverlay({ rollRequest, onComplete }) {
 
   const resultLabel = () => {
     if (result === null) return ''
-    const total = `${result} + (${rollRequest.modifier}) = ${rollRequest.total}`
+    const effective = rollRequest.effective_roll || result
+    const raw = (rollRequest.raw_rolls || []).length > 1 ? `[${rollRequest.raw_rolls.join(', ')}] → ` : ''
+    const chosen = effective !== result ? `${result} → ${effective}` : String(result)
+    const total = `${raw}${chosen} + (${rollRequest.modifier}) = ${rollRequest.total}`
     return `${total} · ${isSuccess ? '✓ Success' : '✗ Failure'}`
   }
 
@@ -127,7 +130,7 @@ export default function DiceRollOverlay({ rollRequest, onComplete }) {
           {rollRequest.dc && (
             <div className="roll-dc">Difficulty Class {rollRequest.dc}</div>
           )}
-          <div className="roll-reason">{rollRequest.reason}</div>
+          <div className="roll-reason">{rollRequest.reason}{rollRequest.mode && rollRequest.mode !== 'normal' ? ` · ${rollRequest.mode}` : ''}</div>
 
           <div className={`dice-display${phase === 'rolling' ? ' rolling' : ''}`}>
             <div className="dice-number">
@@ -139,6 +142,7 @@ export default function DiceRollOverlay({ rollRequest, onComplete }) {
           <div className={`roll-result-line ${resultClass()}`}>
             {resultLabel()}
           </div>
+          {phase === 'result' && rollRequest.modifiers?.length > 0 && <div className="roll-reason">{rollRequest.modifiers.join(' · ')}</div>}
 
           {phase === 'prompt' && (
             <button className="btn-gold" onClick={handleRoll}>

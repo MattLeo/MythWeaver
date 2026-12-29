@@ -211,11 +211,21 @@ pub async fn get_session_summaries(
     pool: &SqlitePool,
     campaign_id: &str,
 ) -> Result<Vec<SessionSummary>> {
+    let mut tx = pool.begin().await?;
+    let value = get_session_summaries_on(&mut *tx, campaign_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_session_summaries_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+) -> Result<Vec<SessionSummary>> {
     let summaries = sqlx::query_as::<_, SessionSummary>(
         "SELECT * FROM session_summaries WHERE campaign_id = ? ORDER BY created_at ASC"
     )
     .bind(campaign_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?;
 
     Ok(summaries)

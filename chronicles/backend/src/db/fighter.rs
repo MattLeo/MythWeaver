@@ -113,11 +113,21 @@ pub async fn get_weapon_masteries(
     pool: &SqlitePool,
     player_id: &str,
 ) -> Result<Vec<WeaponMastery>> {
+    let mut tx = pool.begin().await?;
+    let value = get_weapon_masteries_on(&mut *tx, player_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_weapon_masteries_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+) -> Result<Vec<WeaponMastery>> {
     Ok(sqlx::query_as::<_, WeaponMastery>(
         "SELECT * FROM weapon_mastery WHERE player_id = ?"
     )
     .bind(player_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }
 
@@ -151,6 +161,19 @@ pub async fn change_weapon_mastery(
     new_weapon: &str,
     new_property: &str,
 ) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = change_weapon_mastery_on(&mut *tx, player_id, old_weapon, new_weapon, new_property).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn change_weapon_mastery_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+    old_weapon: &str,
+    new_weapon: &str,
+    new_property: &str,
+) -> Result<()> {
     sqlx::query(
         "UPDATE weapon_mastery SET weapon_type = ?, mastery_property = ?
          WHERE player_id = ? AND weapon_type = ?"
@@ -159,7 +182,7 @@ pub async fn change_weapon_mastery(
     .bind(new_property)
     .bind(player_id)
     .bind(old_weapon)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
     Ok(())
 }
@@ -214,12 +237,23 @@ pub async fn get_superiority_dice(
     player_id: &str,
     pool_name: &str,
 ) -> Result<Option<SuperiorityDice>> {
+    let mut tx = pool.begin().await?;
+    let value = get_superiority_dice_on(&mut *tx, player_id, pool_name).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_superiority_dice_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+    pool_name: &str,
+) -> Result<Option<SuperiorityDice>> {
     Ok(sqlx::query_as::<_, SuperiorityDice>(
         "SELECT * FROM superiority_dice WHERE player_id = ? AND pool_name = ?"
     )
     .bind(player_id)
     .bind(pool_name)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?)
 }
 
@@ -254,13 +288,24 @@ pub async fn restore_superiority_dice(
     player_id: &str,
     pool_name: &str,
 ) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = restore_superiority_dice_on(&mut *tx, player_id, pool_name).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn restore_superiority_dice_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+    pool_name: &str,
+) -> Result<()> {
     sqlx::query(
         "UPDATE superiority_dice SET current_dice = max_dice
          WHERE player_id = ? AND pool_name = ?"
     )
     .bind(player_id)
     .bind(pool_name)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
     Ok(())
 }
@@ -271,11 +316,21 @@ pub async fn get_known_maneuvers(
     pool: &SqlitePool,
     player_id: &str,
 ) -> Result<Vec<KnownManeuver>> {
+    let mut tx = pool.begin().await?;
+    let value = get_known_maneuvers_on(&mut *tx, player_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_known_maneuvers_on(
+    pool: &mut sqlx::SqliteConnection,
+    player_id: &str,
+) -> Result<Vec<KnownManeuver>> {
     Ok(sqlx::query_as::<_, KnownManeuver>(
         "SELECT * FROM known_maneuvers WHERE player_id = ? ORDER BY maneuver_name"
     )
     .bind(player_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }
 

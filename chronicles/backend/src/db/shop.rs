@@ -70,13 +70,27 @@ pub async fn open_shop(
     merchant_npc_id: Option<&str>,
     items: Vec<Value>,
 ) -> Result<Value> {
+    let mut tx = pool.begin().await?;
+    let value = open_shop_on(&mut *tx, campaign_id, shop_name, shop_type, merchant_npc_id, items).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn open_shop_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+    shop_name: &str,
+    shop_type: &str,
+    merchant_npc_id: Option<&str>,
+    items: Vec<Value>,
+) -> Result<Value> {
     // Close any existing open shop first
     sqlx::query(
         "UPDATE shop_sessions SET status = 'closed', updated_at = datetime('now')
          WHERE campaign_id = ? AND status = 'open'"
     )
     .bind(campaign_id)
-    .execute(pool).await?;
+    .execute(&mut *pool).await?;
 
     let session_id = Uuid::new_v4().to_string();
 
@@ -89,7 +103,7 @@ pub async fn open_shop(
     .bind(merchant_npc_id)
     .bind(shop_name)
     .bind(shop_type)
-    .execute(pool).await?;
+    .execute(&mut *pool).await?;
 
     let mut seeded_items = vec![];
 
@@ -139,7 +153,7 @@ pub async fn open_shop(
         .bind(quantity)
         .bind(rarity)
         .bind(notes)
-        .execute(pool).await?;
+        .execute(&mut *pool).await?;
 
         seeded_items.push(json!({
             "id": item_id,
@@ -166,11 +180,21 @@ pub async fn get_active_shop(
     pool: &SqlitePool,
     campaign_id: &str,
 ) -> Result<Option<Value>> {
+    let mut tx = pool.begin().await?;
+    let value = get_active_shop_on(&mut *tx, campaign_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_active_shop_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+) -> Result<Option<Value>> {
     let session = sqlx::query_as::<_, ShopSession>(
         "SELECT * FROM shop_sessions WHERE campaign_id = ? AND status = 'open' LIMIT 1"
     )
     .bind(campaign_id)
-    .fetch_optional(pool).await?;
+    .fetch_optional(&mut *pool).await?;
 
     let session = match session {
         Some(s) => s,
@@ -181,7 +205,7 @@ pub async fn get_active_shop(
         "SELECT * FROM shop_items WHERE shop_session_id = ? ORDER BY item_type, name"
     )
     .bind(&session.id)
-    .fetch_all(pool).await?;
+    .fetch_all(&mut *pool).await?;
 
     Ok(Some(json!({
         "session": session,

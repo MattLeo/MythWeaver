@@ -13,6 +13,20 @@ pub async fn create_location(
     description: &str,
     notes: Option<&str>,
 ) -> Result<Location> {
+    let mut tx = pool.begin().await?;
+    let value = create_location_on(&mut *tx, campaign_id, name, location_type, description, notes).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn create_location_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+    name: &str,
+    location_type: &str,
+    description: &str,
+    notes: Option<&str>,
+) -> Result<Location> {
     let id = Uuid::new_v4().to_string();
 
     sqlx::query(
@@ -25,16 +39,23 @@ pub async fn create_location(
     .bind(location_type)
     .bind(description)
     .bind(notes)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    get_location(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("Location not found after creation"))
+    get_location_on(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("Location not found after creation"))
 }
 
 pub async fn get_location(pool: &SqlitePool, id: &str) -> Result<Option<Location>> {
+    let mut tx = pool.begin().await?;
+    let value = get_location_on(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_location_on(pool: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<Location>> {
     Ok(sqlx::query_as::<_, Location>("SELECT * FROM locations WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?)
 }
 
@@ -43,17 +64,41 @@ pub async fn get_location_by_name(
     campaign_id: &str,
     name: &str,
 ) -> Result<Option<Location>> {
+    let mut tx = pool.begin().await?;
+    let value = get_location_by_name_on(&mut *tx, campaign_id, name).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_location_by_name_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+    name: &str,
+) -> Result<Option<Location>> {
     Ok(sqlx::query_as::<_, Location>(
         "SELECT * FROM locations WHERE campaign_id = ? AND name LIKE ? LIMIT 1"
     )
     .bind(campaign_id)
     .bind(format!("%{}%", name))
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?)
 }
 
 pub async fn update_location(
     pool: &SqlitePool,
+    id: &str,
+    description: Option<&str>,
+    state: Option<&str>,
+    notes: Option<&str>,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = update_location_on(&mut *tx, id, description, state, notes).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_location_on(
+    pool: &mut sqlx::SqliteConnection,
     id: &str,
     description: Option<&str>,
     state: Option<&str>,
@@ -71,7 +116,7 @@ pub async fn update_location(
     .bind(state)
     .bind(notes)
     .bind(id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
     Ok(())
@@ -79,6 +124,16 @@ pub async fn update_location(
 
 pub async fn get_connected_locations(
     pool: &SqlitePool,
+    location_id: &str,
+) -> Result<Vec<Location>> {
+    let mut tx = pool.begin().await?;
+    let value = get_connected_locations_on(&mut *tx, location_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_connected_locations_on(
+    pool: &mut sqlx::SqliteConnection,
     location_id: &str,
 ) -> Result<Vec<Location>> {
     Ok(sqlx::query_as::<_, Location>(
@@ -91,12 +146,25 @@ pub async fn get_connected_locations(
     .bind(location_id)
     .bind(location_id)
     .bind(location_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }
 
 pub async fn connect_locations(
     pool: &SqlitePool,
+    campaign_id: &str,
+    from_id: &str,
+    to_id: &str,
+    travel_notes: Option<&str>,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = connect_locations_on(&mut *tx, campaign_id, from_id, to_id, travel_notes).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn connect_locations_on(
+    pool: &mut sqlx::SqliteConnection,
     campaign_id: &str,
     from_id: &str,
     to_id: &str,
@@ -112,7 +180,7 @@ pub async fn connect_locations(
     .bind(from_id)
     .bind(to_id)
     .bind(travel_notes)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
     Ok(())
@@ -122,6 +190,23 @@ pub async fn connect_locations(
 
 pub async fn create_npc(
     pool: &SqlitePool,
+    campaign_id: &str,
+    name: &str,
+    race: Option<&str>,
+    occupation: Option<&str>,
+    description: &str,
+    personality: Option<&str>,
+    disposition: &str,
+    location_id: Option<&str>,
+) -> Result<Npc> {
+    let mut tx = pool.begin().await?;
+    let value = create_npc_on(&mut *tx, campaign_id, name, race, occupation, description, personality, disposition, location_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn create_npc_on(
+    pool: &mut sqlx::SqliteConnection,
     campaign_id: &str,
     name: &str,
     race: Option<&str>,
@@ -146,16 +231,23 @@ pub async fn create_npc(
     .bind(personality)
     .bind(disposition)
     .bind(location_id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    get_npc(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("NPC not found after creation"))
+    get_npc_on(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("NPC not found after creation"))
 }
 
 pub async fn get_npc(pool: &SqlitePool, id: &str) -> Result<Option<Npc>> {
+    let mut tx = pool.begin().await?;
+    let value = get_npc_on(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_npc_on(pool: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<Npc>> {
     Ok(sqlx::query_as::<_, Npc>("SELECT * FROM npcs WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?)
 }
 
@@ -164,12 +256,23 @@ pub async fn get_npc_by_name(
     campaign_id: &str,
     name: &str,
 ) -> Result<Option<Npc>> {
+    let mut tx = pool.begin().await?;
+    let value = get_npc_by_name_on(&mut *tx, campaign_id, name).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_npc_by_name_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+    name: &str,
+) -> Result<Option<Npc>> {
     Ok(sqlx::query_as::<_, Npc>(
         "SELECT * FROM npcs WHERE campaign_id = ? AND name LIKE ? LIMIT 1"
     )
     .bind(campaign_id)
     .bind(format!("%{}%", name))
-    .fetch_optional(pool)
+    .fetch_optional(&mut *pool)
     .await?)
 }
 
@@ -177,16 +280,40 @@ pub async fn get_npcs_at_location(
     pool: &SqlitePool,
     location_id: &str,
 ) -> Result<Vec<Npc>> {
+    let mut tx = pool.begin().await?;
+    let value = get_npcs_at_location_on(&mut *tx, location_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_npcs_at_location_on(
+    pool: &mut sqlx::SqliteConnection,
+    location_id: &str,
+) -> Result<Vec<Npc>> {
     Ok(sqlx::query_as::<_, Npc>(
         "SELECT * FROM npcs WHERE current_location_id = ? AND is_hidden = 0"
     )
     .bind(location_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }
 
 pub async fn update_npc(
     pool: &SqlitePool,
+    id: &str,
+    disposition: Option<&str>,
+    location_id: Option<&str>,
+    is_alive: Option<bool>,
+    notes: Option<&str>,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = update_npc_on(&mut *tx, id, disposition, location_id, is_alive, notes).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn update_npc_on(
+    pool: &mut sqlx::SqliteConnection,
     id: &str,
     disposition: Option<&str>,
     location_id: Option<&str>,
@@ -207,7 +334,7 @@ pub async fn update_npc(
     .bind(is_alive)
     .bind(notes)
     .bind(id)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
     Ok(())
@@ -217,6 +344,20 @@ pub async fn update_npc(
 
 pub async fn add_world_fact(
     pool: &SqlitePool,
+    campaign_id: &str,
+    category: Option<&str>,
+    title: &str,
+    content: &str,
+    tags: Option<&str>,
+) -> Result<WorldFact> {
+    let mut tx = pool.begin().await?;
+    let value = add_world_fact_on(&mut *tx, campaign_id, category, title, content, tags).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn add_world_fact_on(
+    pool: &mut sqlx::SqliteConnection,
     campaign_id: &str,
     category: Option<&str>,
     title: &str,
@@ -235,21 +376,39 @@ pub async fn add_world_fact(
     .bind(title)
     .bind(content)
     .bind(tags)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
-    get_world_fact(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("World fact not found after creation"))
+    get_world_fact_on(pool, &id).await?.ok_or_else(|| anyhow::anyhow!("World fact not found after creation"))
 }
 
 pub async fn get_world_fact(pool: &SqlitePool, id: &str) -> Result<Option<WorldFact>> {
+    let mut tx = pool.begin().await?;
+    let value = get_world_fact_on(&mut *tx, id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_world_fact_on(pool: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<WorldFact>> {
     Ok(sqlx::query_as::<_, WorldFact>("SELECT * FROM world_facts WHERE id = ?")
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *pool)
         .await?)
 }
 
 pub async fn search_world_facts(
     pool: &SqlitePool,
+    campaign_id: &str,
+    keyword: &str,
+) -> Result<Vec<WorldFact>> {
+    let mut tx = pool.begin().await?;
+    let value = search_world_facts_on(&mut *tx, campaign_id, keyword).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn search_world_facts_on(
+    pool: &mut sqlx::SqliteConnection,
     campaign_id: &str,
     keyword: &str,
 ) -> Result<Vec<WorldFact>> {
@@ -265,7 +424,7 @@ pub async fn search_world_facts(
     .bind(format!("%{}%", keyword))
     .bind(format!("%{}%", keyword))
     .bind(format!("%{}%", keyword))
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }
 
@@ -310,12 +469,23 @@ pub async fn get_abilities(
     owner_id: &str,
     owner_type: &str,
 ) -> Result<Vec<Ability>> {
+    let mut tx = pool.begin().await?;
+    let value = get_abilities_on(&mut *tx, owner_id, owner_type).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_abilities_on(
+    pool: &mut sqlx::SqliteConnection,
+    owner_id: &str,
+    owner_type: &str,
+) -> Result<Vec<Ability>> {
     Ok(sqlx::query_as::<_, Ability>(
         "SELECT * FROM abilities WHERE owner_id = ? AND owner_type = ?"
     )
     .bind(owner_id)
     .bind(owner_type)
-    .fetch_all(pool)
+    .fetch_all(&mut *pool)
     .await?)
 }
 
@@ -324,9 +494,20 @@ pub async fn use_ability(
     ability_id: &str,
     uses: i64,
 ) -> Result<i64> {
+    let mut tx = pool.begin().await?;
+    let value = use_ability_on(&mut *tx, ability_id, uses).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn use_ability_on(
+    pool: &mut sqlx::SqliteConnection,
+    ability_id: &str,
+    uses: i64,
+) -> Result<i64> {
     let ability = sqlx::query_as::<_, Ability>("SELECT * FROM abilities WHERE id = ?")
         .bind(ability_id)
-        .fetch_one(pool)
+        .fetch_one(&mut *pool)
         .await?;
 
     let new_uses = (ability.current_uses - uses).max(0);
@@ -334,7 +515,7 @@ pub async fn use_ability(
     sqlx::query("UPDATE abilities SET current_uses = ? WHERE id = ?")
         .bind(new_uses)
         .bind(ability_id)
-        .execute(pool)
+        .execute(&mut *pool)
         .await?;
 
     Ok(new_uses)
@@ -342,6 +523,18 @@ pub async fn use_ability(
 
 pub async fn refresh_abilities(
     pool: &SqlitePool,
+    owner_id: &str,
+    owner_type: &str,
+    refresh_type: &str,
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let value = refresh_abilities_on(&mut *tx, owner_id, owner_type, refresh_type).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn refresh_abilities_on(
+    pool: &mut sqlx::SqliteConnection,
     owner_id: &str,
     owner_type: &str,
     refresh_type: &str,
@@ -355,7 +548,7 @@ pub async fn refresh_abilities(
         )
         .bind(owner_id)
         .bind(owner_type)
-        .execute(pool)
+        .execute(&mut *pool)
         .await?;
     } else {
         // Short rest only refreshes short_rest abilities
@@ -366,7 +559,7 @@ pub async fn refresh_abilities(
         )
         .bind(owner_id)
         .bind(owner_type)
-        .execute(pool)
+        .execute(&mut *pool)
         .await?;
     }
 

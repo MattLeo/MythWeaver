@@ -47,9 +47,7 @@ The world has no predetermined story. It is built entirely from your choices and
 This branch uses durable AI turns and an authoritative Rust check resolver. The
 DM model proposes actions through tools; it narrates only after receiving their
 results. A roll is persisted, animated in the UI, and resumed using its tool
-call ID. Model requests and tool outcomes are checkpointed. A mutation that
-fails or is interrupted is deliberately **not** retried automatically: inspect
-the game state, then explicitly discard the interrupted turn if needed.
+call ID. Model requests and tool outcomes are checkpointed. New tool mutations, receipts and checkpoints commit atomically. Older interrupted mutations from prior builds remain fail-closed.
 
 ### Configuration
 
@@ -85,21 +83,66 @@ historical events, active threads and due developments, alongside a bounded
 conversation window and journal. Scheduled developments are proposed future
 events that the DM can surface once the appropriate game day arrives.
 
-### Limitations and recovery
+### Extended architecture
 
-- The primary DM directs the scene and produces a confirmed account; the
-  optional tool-free narrator refines that account. The archivist is separate.
-  A standalone typed intent planner, semantic embeddings, and fully autonomous
-  faction simulation remain future extensions.
-- Checkpoints prevent automatic replay of uncertain mutations; legacy game
-  operations are not all atomic across multiple database statements. An
-  interrupted mutation may require manual reconciliation. The UI provides
-  retry/discard actions. Discarding never reverses committed effects.
-- The current check resolver applies ability modifiers, skill/save proficiency
-  and expertise. Situational advantage, disadvantage, temporary effects and
-  class-specific check modifiers require further rules-engine integration.
-- The game remains single-player/local. The DM lock serializes DM turns in the
-  backend process; other game API routes are not a distributed transaction.
-- Back up campaign databases before trying this development branch.
+The typed Director is read-only and defaults to the primary model. Set
+`LLM_DIRECTOR_MODEL` to a model from the same provider, or
+`LLM_PLANNER_ENABLED=false` to use only the direct tool loop. The planner
+proposes an intent/action and a typed check when necessary. The engine resolves
+the check before DM narration, persists its outcome, and prevents duplicate
+checks in the same turn. Invalid planner output falls back to the direct loop.
 
-Run `cargo test` from `chronicles/backend` with `DATABASE_URL` pointing to a SQLite database initialized using migrations 001 and 005 (SQLx checks existing query macros at compile time). GitHub Actions creates a disposable schema automatically. Run `npm ci && npm run build` from `chronicles/frontend`.
+Optional semantic memory uses an OpenAI-compatible embeddings endpoint:
+
+```dotenv
+LLM_EMBEDDING_ENDPOINT=http://127.0.0.1:11434/v1/embeddings
+LLM_EMBEDDING_MODEL=your-installed-embedding-model
+# LLM_EMBEDDING_API_KEY=optional-key
+```
+
+Embedding requests send campaign event excerpts to the endpoint you configure.
+Without configuration (or on service errors), FTS5 retrieval still works.
+Vectors are stored per event and endpoint/model; up to 32 unindexed campaign
+events are processed asynchronously after each completed turn. Retrieval ranks
+up to 5,000 indexed events using cosine similarity.
+
+The world simulator progresses living NPC and faction objectives once per
+campaign day. Objectives spend resources, pause when blocked, and emit canon
+events on completion. Faction tension changes when goals complete. Future
+developments occur on their due days independently of the narration; the DM can
+cancel or revise them before they occur. These are narrative-world facts, not
+automatic changes to player inventory or character decisions.
+
+All DM database actions now share a single SQLite transaction with their
+event receipt and checkpoint. The existing pool-based database entrypoints
+delegate to connection-based implementations. A failed action, including a
+partially populated shop, rolls back rather than leaving partial changes.
+Use grant_item for atomic item creation and acquisition. Earlier individually
+committed actions remain canon when a turn is discarded; transactions do not
+remain open over model requests or player input. Old "executing" checkpoints
+from earlier builds still require inspection and explicit discard.
+
+Skill checks resolve situational advantage/disadvantage (cancelling each other),
+equipment and active saving throw effects, persistent bounded check effects,
+Bless/Bane, Bard Jack of All Trades, Rogue Reliable Talent, and applicable
+Cleric/Druid order bonuses. The roll overlay exposes actual dice and modifiers.
+Effect consumption and the stored result are committed together.
+
+### Testing and limitations
+
+- Back up your campaign database before installing this experimental branch.
+  Migrations 005 and 006 are additive.
+- This is a procedural world simulation, not a full off-screen combat or
+  economic engine. Actor outcomes become canon world facts; changing NPC
+  stats or geography still requires appropriate explicit game tools.
+- The planner does not replace the DM's reasoning or tool validation; only its
+  typed check is mechanically executed before the normal tool loop.
+- The transaction boundary is an individual DM action. Existing separate
+  player-facing API operations are not one global campaign transaction.
+- The check rules cover the listed features, not every D&D condition,
+  optional rule, or spell. Live provider and gameplay testing are still needed.
+
+Run `cargo test` from `chronicles/backend` with `DATABASE_URL` pointing to a
+SQLite database initialized with migrations 001, 005 and 006 (SQLx checks
+existing query macros at compile time). CI creates this database automatically.
+Run `npm ci && npm run build` from `chronicles/frontend`.

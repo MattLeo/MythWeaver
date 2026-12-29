@@ -18,7 +18,7 @@ jobs:
           python3 - <<'PY'
           import pathlib, sqlite3
           db = sqlite3.connect("ci-schema.db")
-          for file in ("001_initial_schema.sql", "005_ai_turns.sql"):
+          for file in ("001_initial_schema.sql", "005_ai_turns.sql", "006_ai_simulation.sql"):
               db.executescript((pathlib.Path("migrations") / file).read_text())
           db.close()
           PY

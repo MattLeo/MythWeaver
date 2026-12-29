@@ -104,6 +104,19 @@ pub async fn start_combat(
     enemies_data: Vec<Value>,
     allies_data: Vec<Value>,
 ) -> Result<Value> {
+    let mut tx = pool.begin().await?;
+    let value = start_combat_on(&mut *tx, campaign_id, player, enemies_data, allies_data).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn start_combat_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+    player: &Player,
+    enemies_data: Vec<Value>,
+    allies_data: Vec<Value>,
+) -> Result<Value> {
     let encounter_id = Uuid::new_v4().to_string();
 
     let action_surge_available = player.class == "Fighter" && player.level >= 2;
@@ -121,7 +134,7 @@ pub async fn start_combat(
     .bind(campaign_id)
     .bind(attacks_remaining)
     .bind(action_surge_available)
-    .execute(pool)
+    .execute(&mut *pool)
     .await?;
 
     let mut participants: Vec<TurnParticipant> = vec![];
@@ -158,7 +171,7 @@ pub async fn start_combat(
         .bind(hp).bind(hp).bind(ac).bind(atk)
         .bind(&dmg_die).bind(dmg_bonus).bind(&dmg_type).bind(init_roll)
         .bind(&enemy_type).bind(&spell_list)
-        .execute(pool).await?;
+        .execute(&mut *pool).await?;
 
         participants.push(TurnParticipant {
             id: enemy_id, name,
@@ -192,7 +205,7 @@ pub async fn start_combat(
         .bind(&name).bind(&desc).bind(&weapon_name)
         .bind(hp).bind(hp).bind(ac).bind(atk)
         .bind(&dmg_die).bind(dmg_bonus).bind(&dmg_type).bind(init_roll)
-        .execute(pool).await?;
+        .execute(&mut *pool).await?;
 
         participants.push(TurnParticipant {
             id: ally_id, name,
@@ -201,8 +214,7 @@ pub async fn start_combat(
         });
     }
 
-    let companions = crate::db::companions::get_active_companions(pool, campaign_id)
-        .await.unwrap_or_default();
+    let companions = crate::db::companions::get_active_companions_on(pool, campaign_id).await?;
 
     for companion in &companions {
         let init_roll = roll(20);
@@ -222,7 +234,7 @@ pub async fn start_combat(
     initial_threat.insert(player.id.clone(), Value::Number(player.armor_class.into()));
     for p in &participants {
         if p.participant_type == "ally" {
-            if let Ok(Some(ally)) = get_enemy(pool, &p.id).await {
+            if let Some(ally) = get_enemy_on(pool, &p.id).await? {
                 initial_threat.insert(ally.id.clone(), Value::Number(ally.armor_class.into()));
             }
         }
@@ -233,7 +245,7 @@ pub async fn start_combat(
     )
     .bind(&threat_str)
     .bind(&encounter_id)
-    .execute(pool).await?;
+    .execute(&mut *pool).await?;
 
     Ok(json!({
         "encounter_id": encounter_id,
@@ -1379,11 +1391,21 @@ pub async fn get_active_encounter(
     pool: &SqlitePool,
     campaign_id: &str,
 ) -> Result<Option<CombatEncounter>> {
+    let mut tx = pool.begin().await?;
+    let value = get_active_encounter_on(&mut *tx, campaign_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_active_encounter_on(
+    pool: &mut sqlx::SqliteConnection,
+    campaign_id: &str,
+) -> Result<Option<CombatEncounter>> {
     Ok(sqlx::query_as::<_, CombatEncounter>(
         "SELECT * FROM combat_encounters WHERE campaign_id = ? AND status = 'active' LIMIT 1"
     )
     .bind(campaign_id)
-    .fetch_optional(pool).await?)
+    .fetch_optional(&mut *pool).await?)
 }
 
 pub async fn get_combat_enemies(
@@ -1398,11 +1420,18 @@ pub async fn get_combat_enemies(
 }
 
 pub async fn get_enemy(pool: &SqlitePool, enemy_id: &str) -> Result<Option<CombatEnemy>> {
+    let mut tx = pool.begin().await?;
+    let value = get_enemy_on(&mut *tx, enemy_id).await?;
+    tx.commit().await?;
+    Ok(value)
+}
+
+pub async fn get_enemy_on(pool: &mut sqlx::SqliteConnection, enemy_id: &str) -> Result<Option<CombatEnemy>> {
     Ok(sqlx::query_as::<_, CombatEnemy>(
         "SELECT * FROM combat_enemies WHERE id = ?"
     )
     .bind(enemy_id)
-    .fetch_optional(pool).await?)
+    .fetch_optional(&mut *pool).await?)
 }
 
 pub async fn declare_attack_target(

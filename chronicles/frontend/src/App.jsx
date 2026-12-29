@@ -420,7 +420,7 @@ export default function App() {
     const roll = pendingRoll
     setPendingRoll(null)
     setLoading(true)
-    const rollMsg = `[Rolled ${roll.skill}: ${roll.result} + (${roll.modifier}) = ${roll.total} vs DC ${roll.dc}]`
+    const rollMsg = `[Rolled ${roll.skill}: ${(roll.raw_rolls || []).length > 1 ? `[${roll.raw_rolls.join(', ')}] → ` : ''}${roll.effective_roll || roll.result} + (${roll.modifier}) = ${roll.total} vs DC ${roll.dc}]`
     setMessages(m => [...m, { role: 'player', content: rollMsg, id: Date.now() }])
     await sendToBackend(campaign.id, session.id, `I rolled for ${roll.skill}.`, gameState, { die: roll.die, result, skill: roll.skill, dc: roll.dc, tool_call_id: roll.tool_call_id }, player, roll.turn_id)
   }

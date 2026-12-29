@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
+use sqlx::SqliteConnection;
 
 use crate::db::{campaign, player, world, items, companions, time, fighter, spells as spells_db};
 use crate::models::Player;
@@ -12,7 +12,7 @@ fn parse_i64(v: &Value) -> i64 {
 }
 
 pub async fn execute_tool(
-    pool: &SqlitePool,
+    pool: &mut SqliteConnection,
     campaign_id: &str,
     tool_name: &str,
     args: &Value,
@@ -22,12 +22,12 @@ pub async fn execute_tool(
         // ── World Query ───────────────────────────────────────────────────────
         "query_location" => {
             let id = args["identifier"].as_str().unwrap_or("");
-            let loc = world::get_location_by_name(pool, campaign_id, id).await?
-                .or(world::get_location(pool, id).await?.filter(|l|l.campaign_id==campaign_id));
+            let loc = world::get_location_by_name_on(pool, campaign_id, id).await?
+                .or(world::get_location_on(pool, id).await?.filter(|l|l.campaign_id==campaign_id));
             match loc {
                 Some(l) => {
-                    let npcs = world::get_npcs_at_location(pool, &l.id).await?;
-                    let connections = world::get_connected_locations(pool, &l.id).await?;
+                    let npcs = world::get_npcs_at_location_on(pool, &l.id).await?;
+                    let connections = world::get_connected_locations_on(pool, &l.id).await?;
                     Ok(json!({
                         "location": l,
                         "npcs_present": npcs,
@@ -42,8 +42,8 @@ pub async fn execute_tool(
 
         "query_npc" => {
             let id = args["identifier"].as_str().unwrap_or("");
-            let npc = world::get_npc_by_name(pool, campaign_id, id).await?
-                .or(world::get_npc(pool, id).await?.filter(|n|n.campaign_id==campaign_id));
+            let npc = world::get_npc_by_name_on(pool, campaign_id, id).await?
+                .or(world::get_npc_on(pool, id).await?.filter(|n|n.campaign_id==campaign_id));
             match npc {
                 Some(n) => Ok(json!(n)),
                 None => Ok(json!({"error": "NPC not found", "identifier": id}))
@@ -52,38 +52,38 @@ pub async fn execute_tool(
 
         "query_world_facts" => {
             let keyword = args["keyword"].as_str().unwrap_or("");
-            let facts = world::search_world_facts(pool, campaign_id, keyword).await?;
+            let facts = world::search_world_facts_on(pool, campaign_id, keyword).await?;
             Ok(json!({"facts": facts, "count": facts.len()}))
         }
 
         "query_nearby_npcs" => {
             let loc_id = args["location_id"].as_str().unwrap_or("");
-            let npcs = world::get_npcs_at_location(pool, loc_id).await?;
+            let npcs = world::get_npcs_at_location_on(pool, loc_id).await?;
             Ok(json!({"npcs": npcs}))
         }
 
         "query_connected_locations" => {
             let loc_id = args["location_id"].as_str().unwrap_or("");
-            let locations = world::get_connected_locations(pool, loc_id).await?;
+            let locations = world::get_connected_locations_on(pool, loc_id).await?;
             Ok(json!({"locations": locations}))
         }
 
         "query_player_state" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let abilities = world::get_abilities(pool, &p.id, "player").await?;
-            let all_items = items::get_player_items(pool, &p.id).await?;
+            let abilities = world::get_abilities_on(pool, &p.id, "player").await?;
+            let all_items = items::get_player_items_on(pool, &p.id).await?;
             let equipped: Vec<_> = all_items.iter().filter(|i| i.is_equipped).cloned().collect();
             let inventory: Vec<_> = all_items.iter().filter(|i| !i.is_equipped).cloned().collect();
-            let active_companions = companions::get_active_companions(pool, campaign_id).await?;
+            let active_companions = companions::get_active_companions_on(pool, campaign_id).await?;
             let current_location = if let Some(loc_id) = &p.current_location_id {
-                world::get_location(pool, loc_id).await?
+                world::get_location_on(pool, loc_id).await?
             } else { None };
-            let campaign_time = time::get_campaign_time(pool, campaign_id).await?;
-            let weapon_masteries = fighter::get_weapon_masteries(pool, &p.id).await?;
-            let known_maneuvers = fighter::get_known_maneuvers(pool, &p.id).await?;
+            let campaign_time = time::get_campaign_time_on(pool, campaign_id).await?;
+            let weapon_masteries = fighter::get_weapon_masteries_on(pool, &p.id).await?;
+            let known_maneuvers = fighter::get_known_maneuvers_on(pool, &p.id).await?;
             let superiority = if let Some(ref sc) = p.subclass {
-                fighter::get_superiority_dice(pool, &p.id, sc).await?
+                fighter::get_superiority_dice_on(pool, &p.id, sc).await?
             } else { None };
             Ok(json!({
                 "player": p,
@@ -100,13 +100,13 @@ pub async fn execute_tool(
         }
 
         "query_time" => {
-            let t = time::get_campaign_time(pool, campaign_id).await?;
+            let t = time::get_campaign_time_on(pool, campaign_id).await?;
             Ok(json!(t))
         }
 
         // ── World Write ───────────────────────────────────────────────────────
         "create_location" => {
-            let loc = world::create_location(
+            let loc = world::create_location_on(
                 pool, campaign_id,
                 args["name"].as_str().unwrap_or("Unknown Location"),
                 args["location_type"].as_str().unwrap_or("area"),
@@ -114,7 +114,7 @@ pub async fn execute_tool(
                 args["notes"].as_str(),
             ).await?;
             if let Some(connect_id) = args["connected_to"].as_str() {
-                world::connect_locations(
+                world::connect_locations_on(
                     pool, campaign_id, connect_id, &loc.id,
                     args["travel_notes"].as_str()
                 ).await?;
@@ -123,7 +123,7 @@ pub async fn execute_tool(
         }
 
         "create_npc" => {
-            let npc = world::create_npc(
+            let npc = world::create_npc_on(
                 pool, campaign_id,
                 args["name"].as_str().unwrap_or("Unknown"),
                 args["race"].as_str(),
@@ -139,7 +139,7 @@ pub async fn execute_tool(
         "add_world_fact" => {
             let tags = args["tags"].as_array()
                 .map(|arr| serde_json::to_string(arr).unwrap_or_default());
-            let fact = world::add_world_fact(
+            let fact = world::add_world_fact_on(
                 pool, campaign_id,
                 args["category"].as_str(),
                 args["title"].as_str().unwrap_or(""),
@@ -152,7 +152,7 @@ pub async fn execute_tool(
         // ── World Mutation ────────────────────────────────────────────────────
         "update_npc" => {
             let npc_id = args["npc_id"].as_str().unwrap_or("");
-            world::update_npc(pool, npc_id,
+            world::update_npc_on(pool, npc_id,
                 args["disposition"].as_str(),
                 args["location_id"].as_str(),
                 args["is_alive"].as_bool(),
@@ -163,7 +163,7 @@ pub async fn execute_tool(
 
         "update_location" => {
             let loc_id = args["location_id"].as_str().unwrap_or("");
-            world::update_location(pool, loc_id,
+            world::update_location_on(pool, loc_id,
                 args["description"].as_str(),
                 args["state"].as_str(),
                 args["notes"].as_str(),
@@ -172,28 +172,28 @@ pub async fn execute_tool(
         }
 
         "move_player" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let loc_id = args["location_id"].as_str().unwrap_or("");
-            let loc = world::get_location(pool, loc_id).await?;
+            let loc = world::get_location_on(pool, loc_id).await?;
             if loc.is_none() {
                 return Ok(json!({
                     "error": "Location not found. Call create_location first.",
                     "location_id": loc_id
                 }));
             }
-            player::update_player_location(pool, &p.id, loc_id).await?;
+            player::update_player_location_on(pool, &p.id, loc_id).await?;
             Ok(json!({"message": "Player moved", "new_location": loc}))
         }
 
         "update_currency" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let delta_pp = parse_i64(&args["platinum"]);
             let delta_gp = parse_i64(&args["gold"]);
             let delta_sp = parse_i64(&args["silver"]);
             let delta_cp = parse_i64(&args["copper"]);
-            let (new_pp, new_gp, new_sp, new_cp) = player::update_currency(
+            let (new_pp, new_gp, new_sp, new_cp) = player::update_currency_on(
                 pool, &p.id, delta_pp, delta_gp, delta_sp, delta_cp
             ).await?;
             Ok(json!({
@@ -209,10 +209,10 @@ pub async fn execute_tool(
         }
 
         "update_gold" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let amount = parse_i64(&args["amount"]);
-            let (new_pp, new_gp, new_sp, new_cp) = player::update_currency(
+            let (new_pp, new_gp, new_sp, new_cp) = player::update_currency_on(
                 pool, &p.id, 0, amount, 0, 0
             ).await?;
             Ok(json!({
@@ -228,63 +228,63 @@ pub async fn execute_tool(
 
         // ── Items ─────────────────────────────────────────────────────────────
         "create_item" => {
-            let item = items::create_item(pool, campaign_id, args).await?;
+            let item = items::create_item_on(pool, campaign_id, args).await?;
             Ok(json!({"item": item, "message": "Item created"}))
         }
 
         "give_item" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let item_id = args["item_id"].as_str().unwrap_or("");
-            items::give_item(pool, item_id, "player", &p.id).await?;
+            items::give_item_on(pool, item_id, "player", &p.id).await?;
             Ok(json!({"message": "Item given to player", "item_id": item_id}))
         }
 
         "remove_item" => {
             let item_id = args["item_id"].as_str().unwrap_or("");
             let qty = parse_i64(&args["quantity"]).max(1);
-            items::remove_item(pool, item_id, qty).await?;
+            items::remove_item_on(pool, item_id, qty).await?;
             Ok(json!({"message": "Item removed"}))
         }
 
         "equip_item" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let item_id = args["item_id"].as_str().unwrap_or("");
             let slot = args["slot"].as_str().unwrap_or("");
-            items::equip_item(pool, item_id, slot, &p.id).await?;
-            let new_ac = items::recalculate_ac(pool, &p.id).await?;
+            items::equip_item_on(pool, item_id, slot, &p.id).await?;
+            let new_ac = items::recalculate_ac_on(pool, &p.id).await?;
             Ok(json!({"message": "Item equipped", "new_ac": new_ac}))
         }
 
         "unequip_item" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let item_id = args["item_id"].as_str().unwrap_or("");
-            items::unequip_item(pool, item_id).await?;
-            let new_ac = items::recalculate_ac(pool, &p.id).await?;
+            items::unequip_item_on(pool, item_id).await?;
+            let new_ac = items::recalculate_ac_on(pool, &p.id).await?;
             Ok(json!({"message": "Item unequipped", "new_ac": new_ac}))
         }
 
         "use_item" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let item_id = args["item_id"].as_str().unwrap_or("");
-            let item = items::get_item(pool, item_id).await?
+            let item = items::get_item_on(pool, item_id).await?
                 .ok_or_else(|| anyhow::anyhow!("Item not found"))?;
             if item.item_type == "consumable" {
-                let effects = items::get_item_effects(pool, item_id).await?;
+                let effects = items::get_item_effects_on(pool, item_id).await?;
                 let mut result = json!({"item_used": item.name});
                 for effect in &effects {
                     if effect.effect_type == "healing" {
                         let heal = effect.value.unwrap_or(4);
                         let new_hp = (p.current_hp + heal).min(p.max_hp);
-                        player::update_player_hp(pool, &p.id, new_hp).await?;
+                        player::update_player_hp_on(pool, &p.id, new_hp).await?;
                         result["healing_applied"] = json!(heal);
                         result["new_hp"] = json!(new_hp);
                     }
                 }
-                items::remove_item(pool, item_id, 1).await?;
+                items::remove_item_on(pool, item_id, 1).await?;
                 Ok(result)
             } else {
                 Ok(json!({"message": "Item used", "item": item.name}))
@@ -292,9 +292,9 @@ pub async fn execute_tool(
         }
 
         "query_items" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let all_items = items::get_player_items(pool, &p.id).await?;
+            let all_items = items::get_player_items_on(pool, &p.id).await?;
             let equipped: Vec<_> = all_items.iter().filter(|i| i.is_equipped).cloned().collect();
             let inventory: Vec<_> = all_items.iter().filter(|i| !i.is_equipped).cloned().collect();
             Ok(json!({"equipped": equipped, "inventory": inventory}))
@@ -303,7 +303,7 @@ pub async fn execute_tool(
         // ── Shopping ──────────────────────────────────────────────────────────
 
         "open_shop" => {
-            if let Ok(Some(_)) = crate::db::shop::get_active_shop(pool, campaign_id).await {
+            if crate::db::shop::get_active_shop_on(pool, campaign_id).await?.is_some() {
                 return Ok(json!({"error": "A shop is already open."}));
             }
 
@@ -322,7 +322,7 @@ pub async fn execute_tool(
                 return Ok(json!({"error": "No items provided to open_shop"}));
             }
 
-            crate::db::shop::open_shop(
+            crate::db::shop::open_shop_on(
                 pool, campaign_id, shop_name, shop_type, merchant_npc_id, raw_items
             ).await
         }
@@ -330,45 +330,46 @@ pub async fn execute_tool(
         // ── Mechanical ────────────────────────────────────────────────────────
         
         "apply_healing" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let amount = parse_i64(&args["amount"]);
+            if !(1..=1000).contains(&amount) { anyhow::bail!("Invalid healing amount"); }
             let new_hp = (p.current_hp + amount).min(p.max_hp);
-            player::update_player_hp(pool, &p.id, new_hp).await?;
+            player::update_player_hp_on(pool, &p.id, new_hp).await?;
             Ok(json!({"healing_applied": amount, "new_hp": new_hp, "max_hp": p.max_hp}))
         }
 
         // ── Companions ────────────────────────────────────────────────────────
         "create_companion" => {
-            let companion = companions::create_companion(pool, campaign_id, args).await?;
+            let companion = companions::create_companion_on(pool, campaign_id, args).await?;
             Ok(json!({"companion": companion, "message": "Companion created"}))
         }
 
         "query_companions" => {
-            let all = companions::get_active_companions(pool, campaign_id).await?;
+            let all = companions::get_active_companions_on(pool, campaign_id).await?;
             Ok(json!({"companions": all}))
         }
 
         "update_companion" => {
             let companion_id = args["companion_id"].as_str().unwrap_or("");
-            companions::update_companion(pool, companion_id, args).await?;
+            companions::update_companion_on(pool, companion_id, args).await?;
             Ok(json!({"message": "Companion updated"}))
         }
 
         "move_companion" => {
             let companion_id = args["companion_id"].as_str().unwrap_or("");
             let loc_id = args["location_id"].as_str().unwrap_or("");
-            companions::update_companion(pool, companion_id, &json!({"location_id": loc_id})).await?;
+            companions::update_companion_on(pool, companion_id, &json!({"location_id": loc_id})).await?;
             Ok(json!({"message": "Companion moved"}))
         }
 
         // ── Progression ───────────────────────────────────────────────────────
         "award_experience" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let amount = parse_i64(&args["amount"]);
             let new_xp = p.experience + amount;
-            player::update_player_xp(pool, &p.id, new_xp).await?;
+            player::update_player_xp_on(pool, &p.id, new_xp).await?;
             let threshold = Player::xp_threshold(p.level);
             let level_up_available = new_xp >= threshold && p.level < 20;
             Ok(json!({
@@ -381,46 +382,46 @@ pub async fn execute_tool(
 
         // ── Abilities ─────────────────────────────────────────────────────────
         "query_abilities" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let abilities = world::get_abilities(pool, &p.id, "player").await?;
+            let abilities = world::get_abilities_on(pool, &p.id, "player").await?;
             Ok(json!({"abilities": abilities}))
         }
 
         "use_ability" => {
             let ability_id = args["ability_id"].as_str().unwrap_or("");
             let uses = parse_i64(&args["uses"]).max(1);
-            let remaining = world::use_ability(pool, ability_id, uses).await?;
+            let remaining = world::use_ability_on(pool, ability_id, uses).await?;
             Ok(json!({"remaining_uses": remaining}))
         }
 
         "rest" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let rest_type = args["rest_type"].as_str().unwrap_or("short");
 
-            world::refresh_abilities(pool, &p.id, "player", rest_type).await?;
+            world::refresh_abilities_on(pool, &p.id, "player", rest_type).await?;
 
-            let active = companions::get_active_companions(pool, campaign_id).await?;
+            let active = companions::get_active_companions_on(pool, campaign_id).await?;
             for companion in &active {
-                world::refresh_abilities(pool, &companion.id, "companion", rest_type).await?;
+                world::refresh_abilities_on(pool, &companion.id, "companion", rest_type).await?;
             }
 
             if let Some(ref sc) = p.subclass {
                 match sc.as_str() {
                     "Battle Master" => {
-                        fighter::restore_superiority_dice(pool, &p.id, "Battle Master").await?;
+                        fighter::restore_superiority_dice_on(pool, &p.id, "Battle Master").await?;
                     }
                     "Psi Warrior" => {
                         if rest_type == "long" {
-                            fighter::restore_superiority_dice(pool, &p.id, "Psi Warrior").await?;
+                            fighter::restore_superiority_dice_on(pool, &p.id, "Psi Warrior").await?;
                         } else {
                             sqlx::query(
                                 "UPDATE superiority_dice SET current_dice = MIN(current_dice + 1, max_dice)
                                  WHERE player_id = ? AND pool_name = 'Psi Warrior'"
                             )
                             .bind(&p.id)
-                            .execute(pool)
+                            .execute(&mut *pool)
                             .await?;
                         }
                     }
@@ -429,19 +430,19 @@ pub async fn execute_tool(
             }
 
             if rest_type == "long" {
-                player::update_player_hp(pool, &p.id, p.max_hp).await?;
-                player::update_death_saves(pool, &p.id, 0, 0, true, false).await?;
-                spells_db::restore_all_spell_slots(pool, &p.id).await?;
-                let _ = spells_db::drop_concentration(pool, &p.id).await;
+                player::update_player_hp_on(pool, &p.id, p.max_hp).await?;
+                player::update_death_saves_on(pool, &p.id, 0, 0, true, false).await?;
+                spells_db::restore_all_spell_slots_on(pool, &p.id).await?;
+                spells_db::drop_concentration_on(pool, &p.id).await?;
                 if p.indomitable_max > 0 {
                     sqlx::query(
                         "UPDATE players SET indomitable_uses = indomitable_max WHERE id = ?"
                     )
                     .bind(&p.id)
-                    .execute(pool)
+                    .execute(&mut *pool)
                     .await?;
                 }
-                time::advance_time(pool, campaign_id, 8, "long rest").await?;
+                time::advance_time_on(pool, campaign_id, 8, "long rest").await?;
                 Ok(json!({
                     "message": "Long rest complete",
                     "hp_restored": p.max_hp - p.current_hp,
@@ -457,7 +458,7 @@ pub async fn execute_tool(
                         WHERE owner_id = ? AND name = 'Rage'"
                     )
                     .bind(&p.id)
-                    .execute(pool)
+                    .execute(&mut *pool)
                     .await?;
                 }
 
@@ -468,11 +469,11 @@ pub async fn execute_tool(
                         WHERE owner_id = ? AND name = 'Wild Shape'"
                     )
                     .bind(&p.id)
-                    .execute(pool)
+                    .execute(&mut *pool)
                     .await?;
                 }
 
-                time::advance_time(pool, campaign_id, 1, "short rest").await?;
+                time::advance_time_on(pool, campaign_id, 1, "short rest").await?;
                 Ok(json!({
                     "message": "Short rest complete",
                     "abilities_refreshed": "short_rest only"
@@ -482,14 +483,14 @@ pub async fn execute_tool(
 
         // ── Death saves ───────────────────────────────────────────────────────
         "roll_death_save" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let success = args["success"].as_bool().unwrap_or(false);
             let nat_20 = args["natural_20"].as_bool().unwrap_or(false);
 
             if nat_20 {
-                player::update_player_hp(pool, &p.id, 1).await?;
-                player::update_death_saves(pool, &p.id, 0, 0, true, false).await?;
+                player::update_player_hp_on(pool, &p.id, 1).await?;
+                player::update_death_saves_on(pool, &p.id, 0, 0, true, false).await?;
                 return Ok(json!({"result": "Natural 20! Player regains 1 HP and stabilizes"}));
             }
 
@@ -501,7 +502,7 @@ pub async fn execute_tool(
 
             let is_stable = new_successes >= 3;
             let is_dead = new_failures >= 3;
-            player::update_death_saves(pool, &p.id, new_successes, new_failures, is_stable, is_dead).await?;
+            player::update_death_saves_on(pool, &p.id, new_successes, new_failures, is_stable, is_dead).await?;
 
             Ok(json!({
                 "successes": new_successes,
@@ -512,12 +513,12 @@ pub async fn execute_tool(
         }
 
         "stabilize_player" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let heal = parse_i64(&args["healing_amount"]).max(1);
             let new_hp = (p.current_hp + heal).min(p.max_hp).max(1);
-            player::update_player_hp(pool, &p.id, new_hp).await?;
-            player::update_death_saves(pool, &p.id, 0, 0, true, false).await?;
+            player::update_player_hp_on(pool, &p.id, new_hp).await?;
+            player::update_death_saves_on(pool, &p.id, 0, 0, true, false).await?;
             Ok(json!({"message": "Player stabilized", "new_hp": new_hp}))
         }
 
@@ -525,13 +526,13 @@ pub async fn execute_tool(
         "advance_time" => {
             let steps = parse_i64(&args["steps"]).max(1);
             let reason = args["reason"].as_str().unwrap_or("");
-            let new_time = time::advance_time(pool, campaign_id, steps, reason).await?;
+            let new_time = time::advance_time_on(pool, campaign_id, steps, reason).await?;
             Ok(json!(new_time))
         }
 
         // ── Events ────────────────────────────────────────────────────────────
         "create_event_table" => {
-            let table = time::create_event_table(
+            let table = time::create_event_table_on(
                 pool, campaign_id,
                 args["name"].as_str().unwrap_or("Event Table"),
                 args["location_type"].as_str(),
@@ -543,30 +544,30 @@ pub async fn execute_tool(
 
         "add_event_entry" => {
             let table_id = args["table_id"].as_str().unwrap_or("");
-            let entry = time::add_event_entry(pool, table_id, campaign_id, args).await?;
+            let entry = time::add_event_entry_on(pool, table_id, campaign_id, args).await?;
             Ok(json!({"entry": entry}))
         }
 
         "query_event_tables" => {
-            let tables = time::get_event_tables(pool, campaign_id).await?;
+            let tables = time::get_event_tables_on(pool, campaign_id).await?;
             Ok(json!({"tables": tables}))
         }
 
         "trigger_event" => {
             let entry_id = args["event_entry_id"].as_str().unwrap_or("");
-            let entry = time::get_event_entry(pool, entry_id).await?;
+            let entry = time::get_event_entry_on(pool, entry_id).await?;
             Ok(json!({"event": entry}))
         }
 
         // ── Session ───────────────────────────────────────────────────────────
         "get_session_summaries" => {
-            let summaries = campaign::get_session_summaries(pool, campaign_id).await?;
+            let summaries = campaign::get_session_summaries_on(pool, campaign_id).await?;
             Ok(json!({"summaries": summaries}))
         }
 
         "add_session_note" => {
             let note = args["note"].as_str().unwrap_or("");
-            world::add_world_fact(
+            world::add_world_fact_on(
                 pool, campaign_id, Some("session_note"), "Session Note", note, None
             ).await?;
             Ok(json!({"message": "Session note saved"}))
@@ -574,10 +575,10 @@ pub async fn execute_tool(
 
         // ── Combat ────────────────────────────────────────────────────────────
         "start_combat" => {
-            if let Ok(Some(_)) = crate::db::combat::get_active_encounter(pool, campaign_id).await {
+            if crate::db::combat::get_active_encounter_on(pool, campaign_id).await?.is_some() {
                 return Ok(json!({"error": "Combat already active."}));
             }
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
 
             let raw_enemies = match args["enemies"].as_array() {
@@ -596,14 +597,14 @@ pub async fn execute_tool(
                 return Ok(json!({"error": "No enemies provided to start_combat"}));
             }
 
-            crate::db::combat::start_combat(pool, campaign_id, &p, raw_enemies, raw_allies).await
+            crate::db::combat::start_combat_on(pool, campaign_id, &p, raw_enemies, raw_allies).await
         }
 
         // ── Fighter ───────────────────────────────────────────────────────────
         "change_weapon_mastery" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            fighter::change_weapon_mastery(
+            fighter::change_weapon_mastery_on(
                 pool, &p.id,
                 args["old_weapon"].as_str().unwrap_or(""),
                 args["new_weapon"].as_str().unwrap_or(""),
@@ -613,17 +614,17 @@ pub async fn execute_tool(
         }
 
         "query_weapon_masteries" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let masteries = fighter::get_weapon_masteries(pool, &p.id).await?;
+            let masteries = fighter::get_weapon_masteries_on(pool, &p.id).await?;
             Ok(json!({"weapon_masteries": masteries}))
         }
 
         "query_superiority_dice" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
+            let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let pool_name = p.subclass.as_deref().unwrap_or("Battle Master");
-            let dice = fighter::get_superiority_dice(pool, &p.id, pool_name).await?;
+            let dice = fighter::get_superiority_dice_on(pool, &p.id, pool_name).await?;
             Ok(json!({"superiority_dice": dice}))
         }
 

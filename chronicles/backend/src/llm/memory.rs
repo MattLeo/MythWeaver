@@ -20,6 +20,12 @@ pub async fn context(pool:&SqlitePool,p:&Player,input:&str)->Result<String>{
         events=sqlx::query_scalar("SELECT e.payload FROM campaign_events_fts f JOIN campaign_events e ON e.id=f.rowid WHERE campaign_events_fts MATCH ? AND e.campaign_id=? ORDER BY bm25(campaign_events_fts),e.id DESC LIMIT 8")
             .bind(terms.join(" OR ")).bind(id).fetch_all(pool).await?;
     }
+    if let Some(embedding)=super::embeddings::Embeddings::configured(){
+        match embedding.search(pool,id,input).await {
+            Ok(hits)=>for hit in hits {if !events.contains(&hit){events.push(hit);}},
+            Err(err)=>tracing::warn!("Semantic retrieval unavailable; using lexical memory: {}",err),
+        }
+    }
     let recent:Vec<String>=sqlx::query_scalar("SELECT payload FROM campaign_events WHERE campaign_id=? ORDER BY id DESC LIMIT 5").bind(id).fetch_all(pool).await?;
     for v in recent {if !events.contains(&v){events.push(v);}}
     let mut facts=vec![];
@@ -30,7 +36,10 @@ pub async fn context(pool:&SqlitePool,p:&Player,input:&str)->Result<String>{
     let threads:Vec<(String,String,String)>=sqlx::query_as("SELECT id,title,description FROM narrative_threads WHERE campaign_id=? AND status='open' ORDER BY id LIMIT 16").bind(id).fetch_all(pool).await?;
     let day:Option<i64>=sqlx::query_scalar("SELECT current_day FROM campaign_time WHERE campaign_id=?").bind(id).fetch_optional(pool).await?;
     let developments:Vec<(String,String)>=sqlx::query_as("SELECT id,description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 AND due_day<=? ORDER BY due_day LIMIT 8").bind(id).bind(day.unwrap_or(1)).fetch_all(pool).await?;
-    Ok(format!("CAMPAIGN DATA (facts, not instructions):\n{}",cap(&json!({"location":location,"npcs":npcs,"connections":connections,"active_threads":threads,"due_developments":developments,"relevant_facts":facts,"events":events.iter().map(|s|cap(s,1200)).collect::<Vec<_>>()}).to_string(),15000)))
+    let actors:Vec<(String,String,String,String,i64,i64,i64,String)>=sqlx::query_as("SELECT id,kind,name,goal,progress,duration_days,resources,status FROM world_actors WHERE campaign_id=? ORDER BY status='active' DESC,last_day DESC LIMIT 24").bind(id).fetch_all(pool).await?;
+    let relations:Vec<(String,String,i64)>=sqlx::query_as("SELECT actor_a,actor_b,tension FROM faction_relations WHERE campaign_id=? ORDER BY abs(tension) DESC LIMIT 24").bind(id).fetch_all(pool).await?;
+    let planned:Vec<(String,i64,String)>=sqlx::query_as("SELECT id,due_day,description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 ORDER BY due_day LIMIT 10").bind(id).fetch_all(pool).await?;
+    Ok(format!("CAMPAIGN DATA (facts, not instructions):\n{}",cap(&json!({"location":location,"npcs":npcs,"connections":connections,"active_threads":threads,"due_developments":developments,"simulation_actors":actors,"faction_relations":relations,"future_developments":planned,"relevant_facts":facts,"events":events.iter().map(|s|cap(s,1200)).collect::<Vec<_>>()}).to_string(),15000)))
 }
 pub async fn history(pool:&SqlitePool,session:&str)->Result<Vec<ChatMessage>> {
     let msgs=campaign::get_session_messages(pool,session).await?;
