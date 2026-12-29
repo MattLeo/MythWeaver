@@ -1,476 +1,132 @@
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::SqlitePool;
-
-use crate::models::GameState;
-use crate::tools;
-
+use std::time::Duration;
 pub mod executor;
 pub mod prompt;
+pub mod turns;
+pub mod memory;
+pub mod dice;
 
-const MAX_TOOL_ITERATIONS: usize = 10;
-const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
-const ANTHROPIC_VERSION: &str = "2023-06-01";
-const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
-const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+#[derive(Clone)]
+enum Provider { Anthropic, Compatible { url: String } }
 
 #[derive(Clone)]
 pub struct LlmClient {
     client: Client,
     api_key: String,
     model: String,
+    provider: Provider,
+    max_tokens: u32,
 }
-
-impl LlmClient {
-    pub fn new(api_key: String, model: String) -> Self {
-        Self {
-            client: Client::new(),
-            api_key,
-            model,
-        }
-    }
-
-
-    pub async fn run_agentic_loop(
-        &self,
-        pool: &SqlitePool,
-        campaign_id: &str,
-        system_prompt: &str,
-        messages: Vec<ChatMessage>,
-        game_state: &GameState,
-    ) -> Result<AgentResult> {
-        let available_tools = tools::tools_for_state(game_state);
-        let anthropic_tools = convert_tools_to_anthropic(&available_tools);
-        let mut current_messages = messages.clone();
-        let mut tool_calls_made: Vec<ToolCallRecord> = vec![];
-        let mut roll_request: Option<RollRequest> = None;
-
-        for iteration in 0..MAX_TOOL_ITERATIONS {
-            tracing::debug!("Agent loop iteration {}", iteration);
-
-            let response = self.chat_completion_anthropic(
-                system_prompt,
-                &current_messages,
-                &anthropic_tools,
-            ).await?;
-
-            let stop_reason = response.stop_reason.as_deref().unwrap_or("end_turn");
-
-            let narrative_text: String = response.content.iter()
-                .filter(|b| b.block_type == "text")
-                .filter_map(|b| b.text.clone())
-                .collect::<Vec<_>>()
-                .join("");
-
-            let tool_uses: Vec<AnthropicToolUse> = response.content.iter()
-                .filter(|b| b.block_type == "tool_use")
-                .filter_map(|b| {
-                    Some(AnthropicToolUse {
-                        id: b.id.clone()?,
-                        name: b.name.clone()?,
-                        input: b.input.clone()?,
-                    })
-                })
-                .collect();
-
-            if stop_reason == "end_turn" || tool_uses.is_empty() {
-                return Ok(AgentResult {
-                    narrative: narrative_text,
-                    tool_calls_made,
-                    roll_request,
-                });
-            }
-
-            // Store the full assistant turn (text + tool_use blocks) in history
-            current_messages.push(ChatMessage {
-                role: "assistant".to_string(),
-                content: if narrative_text.is_empty() { None } else { Some(narrative_text.clone()) },
-                anthropic_content: Some(response.content.clone()),
-                tool_results: None,
-            });
-
-            // Handle request_roll immediately — return before executing other tools
-            if let Some(tc) = tool_uses.iter().find(|t| t.name == "request_roll") {
-                roll_request = Some(RollRequest {
-                    tool_call_id: tc.id.clone(),
-                    die: tc.input["die"].as_str().unwrap_or("d20").to_string(),
-                    skill: tc.input["skill"].as_str().unwrap_or("").to_string(),
-                    dc: tc.input["dc"].as_i64().unwrap_or(10),
-                    reason: tc.input["reason"].as_str().unwrap_or("").to_string(),
-                });
-                return Ok(AgentResult {
-                    narrative: narrative_text,
-                    tool_calls_made,
-                    roll_request,
-                });
-            }
-
-            // Execute all other tools and collect results
-            let mut tool_result_blocks: Vec<Value> = vec![];
-
-            for tc in &tool_uses {
-                tracing::info!("Executing tool: {} with args: {}", tc.name, tc.input);
-
-                let result = executor::execute_tool(
-                    pool,
-                    campaign_id,
-                    &tc.name,
-                    &tc.input,
-                ).await;
-
-                let result_str = match result {
-                    Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_default(),
-                    Err(e) => {
-                        tracing::error!("Tool '{}' error: {}", tc.name, e);
-                        format!("{{\"error\": \"{}\"}}", e)
-                    }
-                };
-
-                tool_calls_made.push(ToolCallRecord {
-                    tool_name: tc.name.clone(),
-                    args: tc.input.clone(),
-                    result: result_str.clone(),
-                });
-
-                tool_result_blocks.push(json!({
-                    "type": "tool_result",
-                    "tool_use_id": tc.id,
-                    "content": result_str
-                }));
-            }
-
-            // Anthropic tool results go as a user message with a content array
-            current_messages.push(ChatMessage {
-                role: "user".to_string(),
-                content: None,
-                anthropic_content: None,
-                tool_results: Some(tool_result_blocks),
-            });
-        }
-
-        Err(anyhow::anyhow!("Agent loop exceeded maximum iterations"))
-    }
-
-
-    pub async fn narrate_combat_result(&self, system: &str, result: &Value) -> Result<String> {
-        let prompt = format!(
-            "Combat result: {}. Write exactly 1-2 sentences of vivid combat narrative describing this outcome. Use ONLY the names and details provided in the combat result above. Do not invent or add any characters, enemies, or details not present in the result. No markdown. No lists.",
-            serde_json::to_string(result).unwrap_or_default()
-        );
-        let messages = vec![ChatMessage::user(&prompt)];
-        let response = self.chat_completion_anthropic(system, &messages, &[]).await?;
-        let content = response.content.iter()
-            .find(|b| b.block_type == "text")
-            .and_then(|b| b.text.clone())
-            .unwrap_or_else(|| "The attack lands.".to_string());
-        Ok(content)
-    }
-
-    async fn chat_completion(
-        &self,
-        system: &str,
-        messages: &[ChatMessage],
-        tools: &[Value],
-    ) -> Result<OpenRouterResponse> {
-        let mut openrouter_messages: Vec<Value> = vec![];
- 
-        // System prompt goes as first message
-        openrouter_messages.push(json!({
-            "role": "system",
-            "content": system
-        }));
- 
-        // Build the rest of the messages
-        for msg in messages {
-            // Tool results — each becomes a separate "tool" role message
-            if let Some(results) = &msg.tool_results {
-                for result in results {
-                    openrouter_messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": result["tool_use_id"],
-                        "content": result["content"]
-                    }));
-                }
-                continue;
-            }
- 
-            // Assistant messages with tool calls stored
-            if msg.role == "assistant" {
-                if let Some(blocks) = &msg.anthropic_content {
-                    let text = blocks.iter()
-                        .find(|b| b.block_type == "text")
-                        .and_then(|b| b.text.clone())
-                        .unwrap_or_default();
- 
-                    let tool_calls: Vec<Value> = blocks.iter()
-                        .filter(|b| b.block_type == "tool_use")
-                        .filter_map(|b| {
-                            let id = b.id.as_ref()?;
-                            let name = b.name.as_ref()?;
-                            let input = b.input.as_ref()?;
-                            Some(json!({
-                                "id": id,
-                                "type": "function",
-                                "function": {
-                                    "name": name,
-                                    "arguments": serde_json::to_string(input).unwrap_or_default()
-                                }
-                            }))
-                        })
-                        .collect();
- 
-                    let mut assistant_msg = json!({ "role": "assistant" });
-                    if !text.is_empty() {
-                        assistant_msg["content"] = json!(text);
-                    }
-                    if !tool_calls.is_empty() {
-                        assistant_msg["tool_calls"] = json!(tool_calls);
-                    }
-                    openrouter_messages.push(assistant_msg);
-                    continue;
-                }
-            }
- 
-            // Plain user or assistant message
-            openrouter_messages.push(json!({
-                "role": msg.role,
-                "content": msg.content.as_deref().unwrap_or("")
-            }));
-        }
- 
-        let mut payload = json!({
-            "model": self.model,
-            "max_tokens": 1024,
-            "messages": openrouter_messages,
-        });
- 
-        if !tools.is_empty() {
-            payload["tools"] = json!(tools);
-        }
- 
-        let response = self.client
-            .post(ANTHROPIC_URL)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .header("HTTP-Referer", "https://mythweaver.app")
-            .header("X-Title", "MythWeaver Chronicles")
-            .json(&payload)
-            .send()
-            .await?;
- 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await?;
-            return Err(anyhow::anyhow!("Anthropic API error {}: {}", status, body));
-        }
- 
-        let or_response: OpenRouterResponse = response.json().await?;
-        Ok(or_response)
-    }
-
-    async fn chat_completion_anthropic(
-        &self,
-        system: &str,
-        messages: &[ChatMessage],
-        tools: &[Value],
-    ) -> Result<AnthropicResponse> {
-        let anthropic_messages = build_anthropic_messages(messages);
-
-        let mut payload = json!({
-            "model": self.model,
-            "max_tokens": 1024,
-            "system": system,          // <-- system is top-level, not a message
-            "messages": anthropic_messages,
-        });
-
-        if !tools.is_empty() {
-            payload["tools"] = json!(tools);
-        }
-
-        let response = self.client
-            .post(ANTHROPIC_URL)
-            .header("x-api-key", &self.api_key)          // <-- different auth header
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("Content-Type", "application/json")
-            .json(&payload)
-            .send()
-            .await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await?;
-            return Err(anyhow::anyhow!("Anthropic API error {}: {}", status, body));
-        }
-
-        let anthropic_response: AnthropicResponse = response.json().await?;
-        Ok(anthropic_response)
-    }
-}
-
-// ─── Tool format conversion ───────────────────────────────────────────────────
-
-fn convert_tools_to_anthropic(tools: &[Value]) -> Vec<Value> {
-    tools.iter().map(|t| {
-        let function = &t["function"];
-        json!({
-            "name": function["name"],
-            "description": function["description"],
-            "input_schema": function["parameters"]
-        })
-    }).collect()
-}
-
-fn convert_tools_for_openrouter(tools: &[Value]) -> Vec<Value> {
-    tools.iter().map(|t| {
-        let function = &t["function"];
-        json!({
-            "type": "function",
-            "function": {
-                "name": function["name"],
-                "description": function["description"],
-                "parameters": function["parameters"]
-            }
-        })
-    }).collect()
-}
-
-// ─── Message building ─────────────────────────────────────────────────────────
-
-fn build_anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
-    messages.iter().map(|msg| {
-        // Tool results → user message with content array of tool_result blocks
-        if let Some(results) = &msg.tool_results {
-            return json!({
-                "role": "user",
-                "content": results
-            });
-        }
-
-        // Assistant messages with tool_use blocks
-        if msg.role == "assistant" {
-            if let Some(content_blocks) = &msg.anthropic_content {
-                return json!({
-                    "role": "assistant",
-                    "content": content_blocks
-                });
-            }
-        }
-
-        // Plain messages
-        json!({
-            "role": msg.role,
-            "content": msg.content.as_deref().unwrap_or("")
-        })
-    }).collect()
-}
-
-// ─── Types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: Option<String>,
-    pub anthropic_content: Option<Vec<AnthropicContentBlock>>,
+    pub blocks: Option<Vec<Block>>,
     pub tool_results: Option<Vec<Value>>,
 }
-
 impl ChatMessage {
-    pub fn user(content: &str) -> Self {
-        Self {
-            role: "user".to_string(),
-            content: Some(content.to_string()),
-            anthropic_content: None,
-            tool_results: None,
-        }
-    }
-
-    pub fn assistant(content: &str) -> Self {
-        Self {
-            role: "assistant".to_string(),
-            content: Some(content.to_string()),
-            anthropic_content: None,
-            tool_results: None,
-        }
-    }
+    pub fn user(s: &str) -> Self { Self {role:"user".into(),content:Some(s.into()),blocks:None,tool_results:None} }
+    pub fn assistant(s: &str) -> Self { Self {role:"assistant".into(),content:Some(s.into()),blocks:None,tool_results:None} }
+    pub fn blocks(blocks: Vec<Block>) -> Self { Self {role:"assistant".into(),content:None,blocks:Some(blocks),tool_results:None} }
+    pub fn results(results: Vec<Value>) -> Self { Self {role:"user".into(),content:None,blocks:None,tool_results:Some(results)} }
 }
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AnthropicContentBlock {
-    #[serde(rename = "type")]
-    pub block_type: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<Value>,
+pub struct Block {
+    #[serde(rename="type")] pub kind: String,
+    #[serde(skip_serializing_if="Option::is_none")] pub text: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub id: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub name: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")] pub input: Option<Value>,
 }
-
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall { pub id: String, pub name: String, pub input: Value }
 #[derive(Debug, Clone)]
-struct AnthropicToolUse {
-    pub id: String,
-    pub name: String,
-    pub input: Value,
+pub struct Completion { pub blocks: Vec<Block>, pub stop_reason: String }
+impl Completion {
+    pub fn text(&self) -> String { self.blocks.iter().filter_map(|b|b.text.as_deref()).collect::<Vec<_>>().join("\n") }
+    pub fn calls(&self) -> Vec<ToolCall> {
+        self.blocks.iter().filter(|b|b.kind=="tool_use").filter_map(|b|Some(ToolCall{id:b.id.clone()?,name:b.name.clone()?,input:b.input.clone()?})).collect()
+    }
 }
-
-#[derive(Debug, Deserialize)]
-struct AnthropicResponse {
-    pub content: Vec<AnthropicContentBlock>,
-    pub stop_reason: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AgentResult {
-    pub narrative: String,
-    pub tool_calls_made: Vec<ToolCallRecord>,
-    pub roll_request: Option<RollRequest>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ToolCallRecord {
-    pub tool_name: String,
-    pub args: Value,
-    pub result: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RollRequest {
-    pub tool_call_id: String,
-    pub die: String,
-    pub skill: String,
-    pub dc: i64,
-    pub reason: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenRouterResponse {
-    pub choices: Vec<OpenRouterChoice>,
-}
- 
-#[derive(Debug, Deserialize)]
-struct OpenRouterChoice {
-    pub message: OpenRouterMessage,
-    pub finish_reason: Option<String>,
-}
- 
-#[derive(Debug, Deserialize)]
-struct OpenRouterMessage {
-    pub content: Option<String>,
-    pub tool_calls: Option<Vec<OpenRouterToolCall>>,
-}
- 
-#[derive(Debug, Deserialize)]
-struct OpenRouterToolCall {
-    pub id: String,
-    pub function: OpenRouterFunction,
-}
- 
-#[derive(Debug, Deserialize)]
-struct OpenRouterFunction {
-    pub name: String,
-    pub arguments: String, // JSON string, needs parsing
+impl LlmClient {
+    pub fn from_env() -> Result<Self> {
+        let kind=std::env::var("LLM_PROVIDER").unwrap_or_else(|_|"anthropic".into());
+        let (provider, key_var, default_url)=match kind.as_str() {
+            "anthropic" => (Provider::Anthropic,"ANTHROPIC_API_KEY",""),
+            "openai" => (Provider::Compatible{url:String::new()},"OPENAI_API_KEY","https://api.openai.com/v1/chat/completions"),
+            "openrouter" => (Provider::Compatible{url:String::new()},"OPENROUTER_API_KEY","https://openrouter.ai/api/v1/chat/completions"),
+            "gemini" => (Provider::Compatible{url:String::new()},"GEMINI_API_KEY","https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+            "ollama" | "compatible" => (Provider::Compatible{url:String::new()},"LLM_API_KEY","http://127.0.0.1:11434/v1/chat/completions"),
+            _ => return Err(anyhow!("Unknown LLM_PROVIDER: {}",kind)),
+        };
+        let provider=match provider { Provider::Compatible{..} => Provider::Compatible{url:std::env::var("LLM_ENDPOINT").unwrap_or_else(|_|default_url.into())}, p=>p };
+        let api_key=std::env::var(key_var).unwrap_or_default();
+        if api_key.is_empty() && !matches!(kind.as_str(),"ollama"|"compatible") {return Err(anyhow!("{} must be set",key_var));}
+        let model=std::env::var("LLM_MODEL").context("Set LLM_MODEL to a model supported by LLM_PROVIDER")?;
+        let max_tokens=std::env::var("LLM_MAX_TOKENS").ok().and_then(|v|v.parse().ok()).unwrap_or(2048);
+        Ok(Self{client:Client::builder().timeout(Duration::from_secs(120)).build()?,api_key,model,provider,max_tokens})
+    }
+    pub fn for_role(&self, env: &str) -> Self {
+        let mut c=self.clone();
+        if let Ok(model)=std::env::var(env) {if !model.is_empty(){c.model=model;}}
+        c
+    }
+    pub async fn complete(&self, rules:&str, context:&str, messages:&[ChatMessage], tools:&[Value]) -> Result<Completion> {
+        let response=match &self.provider {
+            Provider::Anthropic => {
+                let msgs:Vec<Value>=messages.iter().map(|m|{
+                    if let Some(r)=&m.tool_results {json!({"role":"user","content":r})}
+                    else if let Some(b)=&m.blocks {json!({"role":"assistant","content":b})}
+                    else {json!({"role":m.role,"content":m.content.as_deref().unwrap_or("")})}
+                }).collect();
+                let system=if context.is_empty(){json!(rules)}else{json!([{"type":"text","text":rules,"cache_control":{"type":"ephemeral"}},{"type":"text","text":context}])};
+                let mut body=json!({"model":self.model,"max_tokens":self.max_tokens,"system":system,"messages":msgs});
+                if !tools.is_empty(){body["tools"]=json!(tools.iter().map(|t|json!({"name":t["function"]["name"],"description":t["function"]["description"],"input_schema":t["function"]["parameters"]})).collect::<Vec<_>>());}
+                self.client.post("https://api.anthropic.com/v1/messages").header("x-api-key",&self.api_key).header("anthropic-version","2023-06-01").json(&body).send().await?
+            }
+            Provider::Compatible{url}=>{
+                let mut msgs=vec![json!({"role":"system","content":format!("{}\n\n{}",rules,context)})];
+                for m in messages {
+                    if let Some(r)=&m.tool_results {for t in r {msgs.push(json!({"role":"tool","tool_call_id":t["tool_use_id"],"content":t["content"]}));}}
+                    else if let Some(b)=&m.blocks {
+                        let text=b.iter().filter_map(|v|v.text.as_deref()).collect::<Vec<_>>().join("\n");
+                        let calls:Vec<_>=b.iter().filter(|v|v.kind=="tool_use").map(|v|json!({"id":v.id,"type":"function","function":{"name":v.name,"arguments":v.input.as_ref().map(Value::to_string).unwrap_or_else(||"{}".into())}})).collect();
+                        let mut msg=json!({"role":"assistant","content":text});
+                        if !calls.is_empty(){msg["tool_calls"]=json!(calls);}
+                        msgs.push(msg);
+                    } else {msgs.push(json!({"role":m.role,"content":m.content.as_deref().unwrap_or("")}));}
+                }
+                let mut body=json!({"model":self.model,"max_tokens":self.max_tokens,"messages":msgs});
+                if !tools.is_empty(){body["tools"]=json!(tools);}
+                let mut request=self.client.post(url.as_str()).json(&body);
+                if !self.api_key.is_empty(){request=request.bearer_auth(&self.api_key);}
+                request.send().await?
+            }
+        };
+        let status=response.status();
+        if !status.is_success(){return Err(anyhow!("LLM provider returned HTTP {}",status));}
+        let body:Value=response.json().await?;
+        let completion=match &self.provider {
+            Provider::Anthropic=>Completion{blocks:serde_json::from_value(body["content"].clone())?,stop_reason:body["stop_reason"].as_str().unwrap_or("").into()},
+            Provider::Compatible{..}=>{
+                let choice=&body["choices"][0]; let m=&choice["message"];
+                let mut blocks=vec![];
+                if let Some(t)=m["content"].as_str(){blocks.push(Block{kind:"text".into(),text:Some(t.into()),id:None,name:None,input:None});}
+                if let Some(calls)=m["tool_calls"].as_array(){for c in calls {blocks.push(Block{kind:"tool_use".into(),text:None,id:Some(c["id"].as_str().context("missing tool ID")?.into()),name:Some(c["function"]["name"].as_str().context("missing tool name")?.into()),input:Some(serde_json::from_str(c["function"]["arguments"].as_str().context("missing tool arguments")?)?)});}}
+                Completion{blocks,stop_reason:choice["finish_reason"].as_str().unwrap_or("").into()}
+            }
+        };
+        if matches!(completion.stop_reason.as_str(),"length"|"max_tokens"|"content_filter"|"refusal"){return Err(anyhow!("Incomplete model response: {}",completion.stop_reason));}
+        if completion.blocks.is_empty(){return Err(anyhow!("Empty model response"));}
+        Ok(completion)
+    }
+    pub async fn text(&self,rules:&str,input:&str)->Result<String>{
+        let r=self.complete(rules,"",&[ChatMessage::user(input)],&[]).await?;
+        if !r.calls().is_empty(){return Err(anyhow!("Text-only model attempted tool use"));}
+        let text=r.text(); if text.trim().is_empty(){return Err(anyhow!("Empty narrative"));} Ok(text)
+    }
 }

@@ -88,7 +88,7 @@ pub struct Player {
 
 impl Player {
     pub fn modifier(score: i64) -> i64 {
-        (score - 10) / 2
+        (score - 10).div_euclid(2)
     }
 
     pub fn xp_threshold(level: i64) -> i64 {
@@ -692,10 +692,12 @@ pub struct SendMessageRequest {
     pub content: String,
     pub game_state: Option<String>,
     pub roll_result: Option<RollResult>,
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct RollResult {
+    pub tool_call_id: Option<String>,
     pub die: String,
     pub result: i64,
     pub skill: Option<String>,

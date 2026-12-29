@@ -24,6 +24,8 @@ fn exploration_tools() -> Vec<Value> {
     tools.extend(progression_tools());
     tools.extend(fighter_exploration_tools());
     tools.extend(mechanical_tools());
+    tools.extend(ability_tools());
+    tools.push(open_shop_tool());
     tools.push(start_combat_tool());
     tools
 }
@@ -34,19 +36,6 @@ fn combat_tools() -> Vec<Value> {
     // combat UI making direct API calls to the backend.
     let mut tools = vec![];
     tools.extend(world_query_tools());
-    tools.extend(session_tools());
-    tools.push(start_combat_tool());
-    tools.push(tool("award_experience",
-        "Award XP to the player after combat ends.",
-        json!({
-            "type": "object",
-            "properties": {
-                "amount": { "type": "integer" },
-                "reason": { "type": "string" }
-            },
-            "required": ["amount", "reason"]
-        })
-    ));
     tools
 }
 
@@ -62,14 +51,14 @@ fn leveling_tools() -> Vec<Value> {
     vec![]
 }
 
-fn shopping_tools() -> Vec<Value> {
-    let mut tools = vec![];
-    tools.extend(world_query_tools());
-    tools.extend(item_tools());
-    tools.extend(world_mutation_tools());
-    tools.extend(session_tools());
-    tools.push(open_shop_tool());
-    tools
+fn shopping_tools() -> Vec<Value> { world_query_tools() }
+
+pub fn narrative_tools() -> Vec<Value>{
+    vec![
+        tool("update_thread","Create or update a named quest or unresolved narrative thread.",json!({"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["open","resolved","failed"]}},"required":["title","description","status"]})),
+        tool("schedule_development","Schedule a plausible future off-screen world development for a campaign day. The future event is a plan, not yet canon.",json!({"type":"object","properties":{"due_day":{"type":"integer"},"description":{"type":"string"}},"required":["due_day","description"]})),
+        tool("surface_development","Mark a due development from context as surfaced after incorporating it into the scene. Use the exact ID.",json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
+    ]
 }
 
 // ─── World Query ──────────────────────────────────────────────────────────────
@@ -515,7 +504,7 @@ fn ability_tools() -> Vec<Value> {
 fn time_tools() -> Vec<Value> {
     vec![
         tool("advance_time",
-            "Advance time. Use steps=1 for short rest, steps=8 for long rest, steps=2-4 for travel.",
+            "Advance time. Use for travel or elapsed time, never with rest (rest advances time itself).",
             json!({
                 "type": "object",
                 "properties": {
@@ -699,7 +688,7 @@ pub fn request_roll_tool() -> Value {
         json!({
             "type": "object",
             "properties": {
-                "die": { "type": "string", "enum": ["d4","d6","d8","d10","d12","d20","d100"] },
+                "die": { "type": "string", "enum": ["d20"] },
                 "skill": { "type": "string", "description": "e.g. 'Perception', 'Stealth', 'Constitution saving throw'" },
                 "dc": { "type": "integer", "description": "Difficulty class" },
                 "reason": { "type": "string", "description": "Brief narrative reason for the roll" }

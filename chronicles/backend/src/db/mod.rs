@@ -70,6 +70,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Migration error: {}", e))?;
     }
 
+    sqlx::query(include_str!("../../migrations/005_ai_turns.sql")).execute(pool).await?;
     tracing::info!("Database migrations complete");
     Ok(())
 }

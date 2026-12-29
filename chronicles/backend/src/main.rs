@@ -14,6 +14,7 @@ use llm::LlmClient;
 pub struct AppState {
     pub pool: sqlx::SqlitePool,
     pub llm: LlmClient,
+    pub dm_lock: tokio::sync::Mutex<()>,
 }
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -31,18 +32,14 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|| std::path::PathBuf::from("."));
         format!("sqlite:{}/data/mythweaver.db", exe_dir.display())
     });
-    let api_key = std::env::var("ANTHROPIC_API_KEY")
-        .expect("ANTHROPIC_API_KEY must be set");
-    let model = std::env::var("LLM_MODEL")
-        .unwrap_or_else(|_| "inclusionai/ling-2.6-1t:free".to_string());
+    let llm = LlmClient::from_env()?;
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "3001".to_string())
         .parse::<u16>()
         .unwrap_or(3001);
     let pool = db::connect(&database_url).await?;
     db::run_migrations(&pool).await?;
-    let llm = LlmClient::new(api_key, model);
-    let app_state = Arc::new(AppState { pool, llm });
+    let app_state = Arc::new(AppState { pool, llm, dm_lock: tokio::sync::Mutex::new(()) });
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -64,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
 
         // ── Messaging ────────────────────────────────────────────────────────
         .route("/api/message", post(api::send_message))
+        .route("/api/campaigns/:campaign_id/ai-turns/:turn_id/abandon", post(api::abandon_ai_turn))
 
         // ── Combat ───────────────────────────────────────────────────────────
         .route("/api/campaigns/:id/combat", get(api::get_combat_state_handler))

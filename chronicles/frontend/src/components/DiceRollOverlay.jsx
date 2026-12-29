@@ -83,7 +83,7 @@ export default function DiceRollOverlay({ rollRequest, onComplete }) {
 
   const handleRoll = () => {
     setPhase('rolling')
-    const finalResult = Math.floor(Math.random() * sides) + 1
+    const finalResult = rollRequest.result
 
     // Rapid number cycling
     let cycles = 0
@@ -103,21 +103,17 @@ export default function DiceRollOverlay({ rollRequest, onComplete }) {
     onComplete(result)
   }
 
-  const isSuccess = result !== null && rollRequest.dc !== null && result >= rollRequest.dc
-  const isCritical = result === 20
-  const isFumble = result === 1
+  const isSuccess = result !== null && rollRequest.success
 
   const resultLabel = () => {
     if (result === null) return ''
-    if (isCritical) return '✦ Critical Success!'
-    if (isFumble) return '✗ Critical Failure!'
-    if (result >= rollRequest.dc) return '✓ Success'
-    return '✗ Failure'
+    const total = `${result} + (${rollRequest.modifier}) = ${rollRequest.total}`
+    return `${total} · ${isSuccess ? '✓ Success' : '✗ Failure'}`
   }
 
   const resultClass = () => {
     if (result === null) return 'pending'
-    if (isCritical || result >= rollRequest.dc) return 'success'
+    if (isSuccess) return 'success'
     return 'failure'
   }
 

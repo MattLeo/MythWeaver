@@ -23,7 +23,7 @@ pub async fn execute_tool(
         "query_location" => {
             let id = args["identifier"].as_str().unwrap_or("");
             let loc = world::get_location_by_name(pool, campaign_id, id).await?
-                .or(world::get_location(pool, id).await?);
+                .or(world::get_location(pool, id).await?.filter(|l|l.campaign_id==campaign_id));
             match loc {
                 Some(l) => {
                     let npcs = world::get_npcs_at_location(pool, &l.id).await?;
@@ -43,7 +43,7 @@ pub async fn execute_tool(
         "query_npc" => {
             let id = args["identifier"].as_str().unwrap_or("");
             let npc = world::get_npc_by_name(pool, campaign_id, id).await?
-                .or(world::get_npc(pool, id).await?);
+                .or(world::get_npc(pool, id).await?.filter(|n|n.campaign_id==campaign_id));
             match npc {
                 Some(n) => Ok(json!(n)),
                 None => Ok(json!({"error": "NPC not found", "identifier": id}))

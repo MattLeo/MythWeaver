@@ -87,7 +87,7 @@ export async function getSessionMessages(campaignId, sessionId) {
 
 // ─── Messaging ────────────────────────────────────────────────────────────────
 
-export async function sendMessage({ campaignId, sessionId, content, gameState, rollResult }) {
+export async function sendMessage({ campaignId, sessionId, content, gameState, rollResult, requestId }) {
   const res = await fetch(`${BASE}/message`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -97,6 +97,7 @@ export async function sendMessage({ campaignId, sessionId, content, gameState, r
       content,
       game_state: gameState,
       roll_result: rollResult,
+      request_id: requestId,
     })
   })
   if (!res.ok) {
@@ -533,5 +534,10 @@ export async function saveNotes(campaignId, notes) {
     body: JSON.stringify({ notes })
   })
   if (!res.ok) throw new Error('Failed to save notes')
+  return res.json()
+}
+export async function abandonAiTurn(campaignId, turnId) {
+  const res = await fetch(`${BASE}/campaigns/${campaignId}/ai-turns/${turnId}/abandon`, { method: 'POST' })
+  if (!res.ok) throw new Error(await res.text())
   return res.json()
 }

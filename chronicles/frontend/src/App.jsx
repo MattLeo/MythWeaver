@@ -59,6 +59,7 @@ export default function App() {
   const [gameState, setGameState] = useState('exploration')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [pendingRoll, setPendingRoll] = useState(null)
+  const [failedTurn, setFailedTurn] = useState(null)
   const [error, setError] = useState(null)
   const [levelUpAvailable, setLevelUpAvailable] = useState(false)
   const [levelUpResult, setLevelUpResult] = useState(null)
@@ -110,6 +111,12 @@ export default function App() {
         }
       }
 
+      setGameState(campState.game_state || 'exploration')
+      setShowCombat(campState.game_state === 'combat')
+      setShowShop(campState.game_state === 'shopping')
+      const pending = campState.pending_turn
+      if (pending?.status === 'waiting_roll' && pending.roll) setPendingRoll({ ...pending.roll, turn_id: pending.turn_id })
+      else if (pending) setFailedTurn({ campaignId, sessionId: sess.id, content: pending.input, gs: campState.game_state || 'exploration', requestId: pending.turn_id, status: pending.status })
       setLevelUpAvailable(isLevelUpAvailable(campState.player))
       setPhase(PHASE.GAME)
     } catch (e) {
@@ -352,21 +359,22 @@ export default function App() {
   // ── Messaging ───────────────────────────────────────────────────────────────
 
   const handleSend = async (content) => {
-    if (loading || !campaign || !session) return
+    if (loading || failedTurn || pendingRoll || !campaign || !session) return
     setMessages(m => [...m, { role: 'player', content, id: Date.now() }])
     setLoading(true)
     await sendToBackend(campaign.id, session.id, content, gameState, null, player)
   }
 
-  const sendToBackend = async (campaignId, sessionId, content, gs, rollResult) => {
+  const sendToBackend = async (campaignId, sessionId, content, gs, rollResult, currentPlayer = player, requestId = crypto.randomUUID()) => {
     try {
-      const result = await api.sendMessage({ campaignId, sessionId, content, gameState: gs, rollResult })
+      const result = await api.sendMessage({ campaignId, sessionId, content, gameState: gs, rollResult, requestId })
+      setFailedTurn(null)
 
       if (result.type === 'roll_request') {
         if (result.opening_narrative && result.opening_narrative.trim()) {
           setMessages(m => [...m, { role: 'dm', content: result.opening_narrative, tools_used: [], id: Date.now() }])
         }
-        setPendingRoll(result.roll)
+        setPendingRoll({ ...result.roll, turn_id: result.turn_id })
         setLoading(false)
         return
       }
@@ -377,7 +385,7 @@ export default function App() {
         }
 
         if (result.needs_initiative) {
-          const dexMod = Math.floor((player.dex - 10) / 2)
+          const dexMod = Math.floor(((currentPlayer?.dex ?? 10) - 10) / 2)
           setCombatInitiativeBonus(dexMod)
           setShowCombat(true)
           setGameState('combat')
@@ -394,9 +402,10 @@ export default function App() {
         if (result.level_up_available) setLevelUpAvailable(true)
       }
     } catch (e) {
+      setFailedTurn({ campaignId, sessionId, content, gs, rollResult, requestId, status: 'unknown' })
       setMessages(m => [...m, {
         role: 'dm',
-        content: 'The ancient magics waver… (Connection error — is the backend running?)',
+        content: `DM turn interrupted: ${e.message}. Retry or inspect the current state before discarding.`,
         tools_used: [],
         id: Date.now()
       }])
@@ -411,9 +420,9 @@ export default function App() {
     const roll = pendingRoll
     setPendingRoll(null)
     setLoading(true)
-    const rollMsg = `[Rolled ${roll.skill}: ${roll.die} = ${result}${roll.dc ? ` vs DC ${roll.dc}` : ''}]`
+    const rollMsg = `[Rolled ${roll.skill}: ${roll.result} + (${roll.modifier}) = ${roll.total} vs DC ${roll.dc}]`
     setMessages(m => [...m, { role: 'player', content: rollMsg, id: Date.now() }])
-    await sendToBackend(campaign.id, session.id, `I rolled for ${roll.skill}.`, gameState, { die: roll.die, result, skill: roll.skill, dc: roll.dc })
+    await sendToBackend(campaign.id, session.id, `I rolled for ${roll.skill}.`, gameState, { die: roll.die, result, skill: roll.skill, dc: roll.dc, tool_call_id: roll.tool_call_id }, player, roll.turn_id)
   }
 
   // ── Session management ──────────────────────────────────────────────────────
@@ -428,7 +437,7 @@ export default function App() {
     await handleEndSession()
     setCampaign(null); setSession(null); setPlayer(null)
     setAbilities([]); setItems([]); setCompanions([])
-    setCampaignTime(null); setMessages([]); setPendingRoll(null)
+    setCampaignTime(null); setMessages([]); setPendingRoll(null); setFailedTurn(null)
     setGameState('exploration'); setLevelUpAvailable(false)
     setLevelUpResult(null); setShowLevelUp(false)
     setPhase(PHASE.TITLE)
@@ -528,6 +537,13 @@ export default function App() {
         sidebarOpen={sidebarOpen}
       />
 
+      {failedTurn && !pendingRoll && (
+        <div role="alert" style={{ position: 'fixed', bottom: 85, right: 20, zIndex: 90, padding: 16, background: '#171c2a', border: '1px solid #b79b59', color: '#eee', maxWidth: 320 }}>
+          <p>DM turn interrupted. Retry resumes the saved turn. Discarding does not undo previous game effects.</p>
+          <button disabled={loading || failedTurn.status === 'executing'} onClick={async () => { setLoading(true); await sendToBackend(failedTurn.campaignId, failedTurn.sessionId, failedTurn.content, failedTurn.gs, failedTurn.rollResult || null, player, failedTurn.requestId) }}>Retry turn</button>{' '}
+          <button disabled={loading} onClick={async () => { if (!window.confirm('Discard this turn? Any game changes already made will remain.')) return; try { const current = await api.getCampaignState(failedTurn.campaignId); if (current.pending_turn) await api.abandonAiTurn(failedTurn.campaignId, current.pending_turn.turn_id); setFailedTurn(null); await refreshPlayerState(failedTurn.campaignId) } catch(e) { setError(e.message) } }}>Discard turn</button>
+        </div>
+      )}
       {pendingRoll && (
         <DiceRollOverlay rollRequest={pendingRoll} onComplete={handleRollComplete} />
       )}

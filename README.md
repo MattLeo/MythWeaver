@@ -41,3 +41,66 @@ The world has no predetermined story. It is built entirely from your choices and
 ---
 
 *Built by Matt Taylor · Powered by Anthropic Claude · D&D 5th Edition*
+
+## GPT v1 AI architecture
+
+This branch uses durable AI turns and an authoritative Rust check resolver. The
+DM model proposes actions through tools; it narrates only after receiving their
+results. A roll is persisted, animated in the UI, and resumed using its tool
+call ID. Model requests and tool outcomes are checkpointed. A mutation that
+fails or is interrupted is deliberately **not** retried automatically: inspect
+the game state, then explicitly discard the interrupted turn if needed.
+
+### Configuration
+
+Set `LLM_MODEL` explicitly to a tool-capable model available from the selected
+provider. Set `LLM_PROVIDER` to one of these:
+
+| Provider | API key environment variable |
+| --- | --- |
+| anthropic (default) | ANTHROPIC_API_KEY |
+| openai | OPENAI_API_KEY |
+| openrouter | OPENROUTER_API_KEY |
+| gemini | GEMINI_API_KEY |
+| ollama / compatible | LLM_API_KEY (optional for local endpoints) |
+
+For compatible providers, `LLM_ENDPOINT` can override the full chat-completions
+URL. `LLM_MAX_TOKENS` defaults to 2048. Set `LLM_ARCHIVIST_MODEL` optionally to
+a smaller model **at the same provider** for the tool-free journal and session
+summarization tasks. Set `LLM_NARRATOR_MODEL` at the same provider to enable an optional, tool-free prose refinement pass (off by default). Anthropic static instructions use ephemeral cache
+directives; cache hits depend on the model and provider minimum prefix size.
+
+Example local configuration (choose an installed tool-capable model):
+
+```dotenv
+LLM_PROVIDER=ollama
+LLM_ENDPOINT=http://127.0.0.1:11434/v1/chat/completions
+LLM_MODEL=your-installed-model
+```
+
+The additive migration 005 creates durable turns, FTS5-indexed campaign events,
+narrative threads and scheduled developments. Existing campaign tables remain.
+The context builder retrieves the immediate scene, relevant world facts,
+historical events, active threads and due developments, alongside a bounded
+conversation window and journal. Scheduled developments are proposed future
+events that the DM can surface once the appropriate game day arrives.
+
+### Limitations and recovery
+
+- The primary DM directs the scene and produces a confirmed account; the
+  optional tool-free narrator refines that account. The archivist is separate.
+  A standalone typed intent planner, semantic embeddings, and fully autonomous
+  faction simulation remain future extensions.
+- Checkpoints prevent automatic replay of uncertain mutations; legacy game
+  operations are not all atomic across multiple database statements. An
+  interrupted mutation may require manual reconciliation. The UI provides
+  retry/discard actions. Discarding never reverses committed effects.
+- The current check resolver applies ability modifiers, skill/save proficiency
+  and expertise. Situational advantage, disadvantage, temporary effects and
+  class-specific check modifiers require further rules-engine integration.
+- The game remains single-player/local. The DM lock serializes DM turns in the
+  backend process; other game API routes are not a distributed transaction.
+- Back up campaign databases before trying this development branch.
+
+Run `cargo test` from `chronicles/backend` and `npm ci && npm run build`
+from `chronicles/frontend`.
