@@ -102,5 +102,4 @@ events that the DM can surface once the appropriate game day arrives.
   backend process; other game API routes are not a distributed transaction.
 - Back up campaign databases before trying this development branch.
 
-Run `cargo test` from `chronicles/backend` and `npm ci && npm run build`
-from `chronicles/frontend`.
+Run `cargo test` from `chronicles/backend` with `DATABASE_URL` pointing to a SQLite database initialized using migrations 001 and 005 (SQLx checks existing query macros at compile time). GitHub Actions creates a disposable schema automatically. Run `npm ci && npm run build` from `chronicles/frontend`.

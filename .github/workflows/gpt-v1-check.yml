@@ -13,6 +13,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare SQLx compile-time schema
+        run: |
+          python3 - <<'PY'
+          import pathlib, sqlite3
+          db = sqlite3.connect("ci-schema.db")
+          for file in ("001_initial_schema.sql", "005_ai_turns.sql"):
+              db.executescript((pathlib.Path("migrations") / file).read_text())
+          db.close()
+          PY
+          echo "DATABASE_URL=sqlite:${GITHUB_WORKSPACE}/chronicles/backend/ci-schema.db" >> "$GITHUB_ENV"
       - run: cargo test
   frontend:
     runs-on: ubuntu-latest
