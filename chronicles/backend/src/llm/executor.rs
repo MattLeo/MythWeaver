@@ -1,9 +1,13 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use crate::db::{campaign, player, world, items, companions, time, fighter, spells as spells_db};
-use crate::models::Player;
+use crate::db::{
+    actions, companions, consequences, fighter, items, memory, player, quests,
+    spells as spells_db, time, world,
+};
+use crate::db::world::Match;
+use crate::models::{Player, RestType};
 
 fn parse_i64(v: &Value) -> i64 {
     v.as_i64()
@@ -11,9 +15,26 @@ fn parse_i64(v: &Value) -> i64 {
         .unwrap_or(0)
 }
 
+/// Text the model sent, or None if it was missing or blank.
+fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    text(args, key).ok_or_else(|| anyhow::anyhow!("'{key}' is required"))
+}
+
+async fn the_player(pool: &SqlitePool, campaign_id: &str) -> Result<Player> {
+    player::get_player_by_campaign(pool, campaign_id).await?
+        .ok_or_else(|| anyhow::anyhow!("No player found"))
+}
+
+/// Runs one tool. An error goes back to the storyteller marked as a failure, so
+/// anything that changed nothing must return one.
 pub async fn execute_tool(
     pool: &SqlitePool,
     campaign_id: &str,
+    turn_id: &str,
     tool_name: &str,
     args: &Value,
 ) -> Result<Value> {
@@ -21,51 +42,43 @@ pub async fn execute_tool(
 
         // ── World Query ───────────────────────────────────────────────────────
         "query_location" => {
-            let id = args["identifier"].as_str().unwrap_or("");
-            let loc = world::get_location_by_name(pool, campaign_id, id).await?
-                .or(world::get_location(pool, id).await?);
-            match loc {
-                Some(l) => {
+            let name = required(args, "identifier")?;
+            match world::find_location(pool, campaign_id, name).await? {
+                Match::One(l) => {
                     let npcs = world::get_npcs_at_location(pool, &l.id).await?;
                     let connections = world::get_connected_locations(pool, &l.id).await?;
+                    let facts = memory::about(pool, campaign_id, &l.id, 15).await?;
                     Ok(json!({
                         "location": l,
+                        "facts": facts,
                         "npcs_present": npcs,
                         "connected_locations": connections.iter().map(|c| json!({
                             "id": c.id, "name": c.name
                         })).collect::<Vec<_>>()
                     }))
                 }
-                None => Ok(json!({"error": "Location not found", "identifier": id}))
+                // Not an error: asking whether a place exists is how to start one.
+                Match::None => Ok(json!({"found": false, "identifier": name})),
+                Match::Several(names) => Ok(json!({"found": false, "did_you_mean": names})),
             }
         }
 
         "query_npc" => {
-            let id = args["identifier"].as_str().unwrap_or("");
-            let npc = world::get_npc_by_name(pool, campaign_id, id).await?
-                .or(world::get_npc(pool, id).await?);
-            match npc {
-                Some(n) => Ok(json!(n)),
-                None => Ok(json!({"error": "NPC not found", "identifier": id}))
+            let name = required(args, "identifier")?;
+            match world::find_npc(pool, campaign_id, name).await? {
+                Match::One(n) => {
+                    let facts = memory::about(pool, campaign_id, &n.id, 20).await?;
+                    Ok(json!({"npc": n, "facts": facts}))
+                }
+                Match::None => Ok(json!({"found": false, "identifier": name})),
+                Match::Several(names) => Ok(json!({"found": false, "did_you_mean": names})),
             }
         }
 
-        "query_world_facts" => {
-            let keyword = args["keyword"].as_str().unwrap_or("");
-            let facts = world::search_world_facts(pool, campaign_id, keyword).await?;
+        "search_memory" => {
+            let past = args["include_past"].as_bool().unwrap_or(false);
+            let facts = memory::search(pool, campaign_id, required(args, "query")?, 15, past).await?;
             Ok(json!({"facts": facts, "count": facts.len()}))
-        }
-
-        "query_nearby_npcs" => {
-            let loc_id = args["location_id"].as_str().unwrap_or("");
-            let npcs = world::get_npcs_at_location(pool, loc_id).await?;
-            Ok(json!({"npcs": npcs}))
-        }
-
-        "query_connected_locations" => {
-            let loc_id = args["location_id"].as_str().unwrap_or("");
-            let locations = world::get_connected_locations(pool, loc_id).await?;
-            Ok(json!({"locations": locations}))
         }
 
         "query_player_state" => {
@@ -99,21 +112,35 @@ pub async fn execute_tool(
             }))
         }
 
-        "query_time" => {
-            let t = time::get_campaign_time(pool, campaign_id).await?;
-            Ok(json!(t))
-        }
-
         // ── World Write ───────────────────────────────────────────────────────
         "create_location" => {
+            let name = required(args, "name")?;
+            if !args["confirm_new"].as_bool().unwrap_or(false) {
+                match world::find_location(pool, campaign_id, name).await? {
+                    Match::One(l) if world::norm(&l.name) == world::norm(name) =>
+                        return Ok(json!({"location": l, "message": "This place already exists. Use it."})),
+                    Match::One(l) => bail!(
+                        "A place called '{}' ({}) already exists. Use its id if it is the same place. If not, call create_location again with confirm_new.",
+                        l.name, l.id),
+                    Match::Several(names) => bail!(
+                        "Similar places exist: {}. Use one of them, or call create_location again with confirm_new.",
+                        names.join(", ")),
+                    Match::None => {}
+                }
+            }
+            let connect_id = text(args, "connected_to");
+            if let Some(id) = connect_id {
+                if world::get_location(pool, id).await?.is_none() {
+                    bail!("connected_to must be the id of an existing location");
+                }
+            }
             let loc = world::create_location(
-                pool, campaign_id,
-                args["name"].as_str().unwrap_or("Unknown Location"),
+                pool, campaign_id, name,
                 args["location_type"].as_str().unwrap_or("area"),
                 args["description"].as_str().unwrap_or(""),
                 args["notes"].as_str(),
             ).await?;
-            if let Some(connect_id) = args["connected_to"].as_str() {
+            if let Some(connect_id) = connect_id {
                 world::connect_locations(
                     pool, campaign_id, connect_id, &loc.id,
                     args["travel_notes"].as_str()
@@ -123,15 +150,29 @@ pub async fn execute_tool(
         }
 
         "create_npc" => {
+            let name = required(args, "name")?;
+            if !args["confirm_new"].as_bool().unwrap_or(false) {
+                match world::find_npc(pool, campaign_id, name).await? {
+                    Match::One(n) if world::norm(&n.name) == world::norm(name) =>
+                        return Ok(json!({"npc": n, "message": "This person already exists. Use them."})),
+                    Match::One(n) => bail!(
+                        "Someone called '{}' ({}) already exists. Use their id if it is the same person. If not, call create_npc again with confirm_new.",
+                        n.name, n.id),
+                    Match::Several(names) => bail!(
+                        "Similar people exist: {}. Use one of them, or call create_npc again with confirm_new.",
+                        names.join(", ")),
+                    Match::None => {}
+                }
+            }
             let npc = world::create_npc(
-                pool, campaign_id,
-                args["name"].as_str().unwrap_or("Unknown"),
+                pool, campaign_id, name,
                 args["race"].as_str(),
                 args["occupation"].as_str(),
                 args["description"].as_str().unwrap_or(""),
                 args["personality"].as_str(),
-                args["disposition"].as_str().unwrap_or("neutral"),
-                args["location_id"].as_str(),
+                text(args, "disposition").unwrap_or("neutral"),
+                text(args, "location_id"),
+                text(args, "role"),
             ).await?;
             Ok(json!({"npc": npc, "message": "NPC created"}))
         }
@@ -151,24 +192,62 @@ pub async fn execute_tool(
 
         // ── World Mutation ────────────────────────────────────────────────────
         "update_npc" => {
-            let npc_id = args["npc_id"].as_str().unwrap_or("");
-            world::update_npc(pool, npc_id,
-                args["disposition"].as_str(),
-                args["location_id"].as_str(),
-                args["is_alive"].as_bool(),
-                args["notes"].as_str(),
-            ).await?;
-            Ok(json!({"message": "NPC updated", "npc_id": npc_id}))
+            let npc = world::update_npc(pool, campaign_id, required(args, "npc_id")?, world::NpcChange {
+                disposition: text(args, "disposition"),
+                location_id: text(args, "location_id"),
+                is_alive: args["is_alive"].as_bool(),
+                note: text(args, "note"),
+                alias: text(args, "alias"),
+                role: text(args, "role"),
+                turn_id: Some(turn_id),
+                source: "storyteller",
+            }).await?;
+            Ok(json!({"message": "NPC updated", "npc": npc}))
         }
 
         "update_location" => {
-            let loc_id = args["location_id"].as_str().unwrap_or("");
-            world::update_location(pool, loc_id,
-                args["description"].as_str(),
-                args["state"].as_str(),
-                args["notes"].as_str(),
+            let loc = world::update_location(pool, campaign_id, required(args, "location_id")?,
+                text(args, "description"),
+                text(args, "state"),
+                text(args, "note"),
+                Some(turn_id),
             ).await?;
-            Ok(json!({"message": "Location updated", "location_id": loc_id}))
+            Ok(json!({"message": "Location updated", "location": loc}))
+        }
+
+        // ── Quests ────────────────────────────────────────────────────────────
+        "create_quest" => {
+            let quest = quests::create(
+                pool, campaign_id,
+                required(args, "kind")?, required(args, "title")?,
+                args["description"].as_str().unwrap_or(""),
+                text(args, "giver_npc_id"), Some(turn_id), "storyteller",
+            ).await?;
+            Ok(json!({"quest": quest}))
+        }
+
+        "update_quest" => {
+            let (id, status) = (required(args, "quest_id")?, required(args, "status")?);
+            let note = args["note"].as_str().unwrap_or("");
+            let changed = quests::set_status(pool, campaign_id, id, status, note, Some(turn_id), "storyteller").await?;
+            if changed && status == "completed" {
+                let title = quests::get(pool, campaign_id, id).await?.map(|q| q.title).unwrap_or_default();
+                actions::record(pool, campaign_id, actions::NewAction {
+                    event_type: "quest_completed",
+                    deliberate: true, succeeded: true, witnessed: true,
+                    description: &format!("The player completed \"{title}\". {note}"),
+                    turn_id: Some(turn_id), source: "code",
+                    ..Default::default()
+                }).await?;
+            }
+            Ok(json!({"message": "Quest updated", "status": status}))
+        }
+
+        "resolve_consequence" => {
+            consequences::resolve(
+                pool, campaign_id, required(args, "consequence_id")?, required(args, "outcome")?,
+            ).await?;
+            Ok(json!({"message": "Consequence ended"}))
         }
 
         "move_player" => {
@@ -177,12 +256,10 @@ pub async fn execute_tool(
             let loc_id = args["location_id"].as_str().unwrap_or("");
             let loc = world::get_location(pool, loc_id).await?;
             if loc.is_none() {
-                return Ok(json!({
-                    "error": "Location not found. Call create_location first.",
-                    "location_id": loc_id
-                }));
+                bail!("No location has the id '{loc_id}'. Use an id from the scene packet, query_location or create_location.");
             }
             player::update_player_location(pool, &p.id, loc_id).await?;
+            consequences::release_due(pool, campaign_id).await?;
             Ok(json!({"message": "Player moved", "new_location": loc}))
         }
 
@@ -193,30 +270,18 @@ pub async fn execute_tool(
             let delta_gp = parse_i64(&args["gold"]);
             let delta_sp = parse_i64(&args["silver"]);
             let delta_cp = parse_i64(&args["copper"]);
+            let has = p.platinum * 1000 + p.gold * 100 + p.silver * 10 + p.copper;
+            let change = delta_pp * 1000 + delta_gp * 100 + delta_sp * 10 + delta_cp;
+            if has + change < 0 {
+                bail!("The player cannot afford that. They have {}pp {}gp {}sp {}cp.",
+                    p.platinum, p.gold, p.silver, p.copper);
+            }
             let (new_pp, new_gp, new_sp, new_cp) = player::update_currency(
                 pool, &p.id, delta_pp, delta_gp, delta_sp, delta_cp
             ).await?;
             Ok(json!({
                 "message": "Currency updated",
                 "reason": args["reason"],
-                "new_balance": {
-                    "platinum": new_pp,
-                    "gold": new_gp,
-                    "silver": new_sp,
-                    "copper": new_cp
-                }
-            }))
-        }
-
-        "update_gold" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
-                .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let amount = parse_i64(&args["amount"]);
-            let (new_pp, new_gp, new_sp, new_cp) = player::update_currency(
-                pool, &p.id, 0, amount, 0, 0
-            ).await?;
-            Ok(json!({
-                "message": "Gold updated",
                 "new_balance": {
                     "platinum": new_pp,
                     "gold": new_gp,
@@ -233,35 +298,53 @@ pub async fn execute_tool(
         }
 
         "give_item" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
-                .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let item_id = args["item_id"].as_str().unwrap_or("");
+            let p = the_player(pool, campaign_id).await?;
+            let item_id = required(args, "item_id")?;
+            let from = match text(args, "from_npc_id") {
+                Some(id) => Some(world::get_npc(pool, id).await?
+                    .ok_or_else(|| anyhow::anyhow!("No NPC has the id '{id}'"))?),
+                None => None,
+            };
             items::give_item(pool, item_id, "player", &p.id).await?;
+            let how = text(args, "how").unwrap_or("found");
+            items::set_origin(pool, item_id, how, from.as_ref().map(|n| n.id.as_str())).await?;
+            if how == "stolen" {
+                let item = items::get_owned(pool, item_id, &p.id).await?;
+                actions::record(pool, campaign_id, actions::NewAction {
+                    event_type: "theft",
+                    target_npc_id: from.as_ref().map(|n| n.id.as_str()),
+                    target_name: from.as_ref().map(|n| n.name.as_str()),
+                    was_hostile: from.as_ref().is_some_and(|n| n.disposition == "hostile"),
+                    deliberate: true, succeeded: true,
+                    scale: match item.rarity.as_str() { "common" => 1, "uncommon" => 2, _ => 3 },
+                    description: &format!("The player stole {}{}.", item.name,
+                        from.as_ref().map(|n| format!(" from {}", n.name)).unwrap_or_default()),
+                    turn_id: Some(turn_id), source: "code",
+                    ..Default::default()
+                }).await?;
+            }
             Ok(json!({"message": "Item given to player", "item_id": item_id}))
         }
 
         "remove_item" => {
-            let item_id = args["item_id"].as_str().unwrap_or("");
-            let qty = parse_i64(&args["quantity"]).max(1);
-            items::remove_item(pool, item_id, qty).await?;
-            Ok(json!({"message": "Item removed"}))
+            let p = the_player(pool, campaign_id).await?;
+            let item = items::get_owned(pool, required(args, "item_id")?, &p.id).await?;
+            items::remove_item(pool, &item.id, parse_i64(&args["quantity"]).max(1)).await?;
+            Ok(json!({"message": "Item removed", "item": item.name}))
         }
 
         "equip_item" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
-                .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let item_id = args["item_id"].as_str().unwrap_or("");
-            let slot = args["slot"].as_str().unwrap_or("");
-            items::equip_item(pool, item_id, slot, &p.id).await?;
+            let p = the_player(pool, campaign_id).await?;
+            let item = items::get_owned(pool, required(args, "item_id")?, &p.id).await?;
+            items::equip_item(pool, &item.id, required(args, "slot")?, &p.id).await?;
             let new_ac = items::recalculate_ac(pool, &p.id).await?;
             Ok(json!({"message": "Item equipped", "new_ac": new_ac}))
         }
 
         "unequip_item" => {
-            let p = player::get_player_by_campaign(pool, campaign_id).await?
-                .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let item_id = args["item_id"].as_str().unwrap_or("");
-            items::unequip_item(pool, item_id).await?;
+            let p = the_player(pool, campaign_id).await?;
+            let item = items::get_owned(pool, required(args, "item_id")?, &p.id).await?;
+            items::unequip_item(pool, &item.id).await?;
             let new_ac = items::recalculate_ac(pool, &p.id).await?;
             Ok(json!({"message": "Item unequipped", "new_ac": new_ac}))
         }
@@ -269,9 +352,8 @@ pub async fn execute_tool(
         "use_item" => {
             let p = player::get_player_by_campaign(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let item_id = args["item_id"].as_str().unwrap_or("");
-            let item = items::get_item(pool, item_id).await?
-                .ok_or_else(|| anyhow::anyhow!("Item not found"))?;
+            let item_id = required(args, "item_id")?;
+            let item = items::get_owned(pool, item_id, &p.id).await?;
             if item.item_type == "consumable" {
                 let effects = items::get_item_effects(pool, item_id).await?;
                 let mut result = json!({"item_used": item.name});
@@ -303,10 +385,6 @@ pub async fn execute_tool(
         // ── Shopping ──────────────────────────────────────────────────────────
 
         "open_shop" => {
-            if let Ok(Some(_)) = crate::db::shop::get_active_shop(pool, campaign_id).await {
-                return Ok(json!({"error": "A shop is already open."}));
-            }
-
             let shop_name = args["shop_name"].as_str().unwrap_or("Shop");
             let shop_type = args["shop_type"].as_str().unwrap_or("general");
             let merchant_npc_id = args["merchant_npc_id"].as_str();
@@ -319,7 +397,7 @@ pub async fn execute_tool(
             };
 
             if raw_items.is_empty() {
-                return Ok(json!({"error": "No items provided to open_shop"}));
+                bail!("open_shop needs a list of items to sell");
             }
 
             crate::db::shop::open_shop(
@@ -397,13 +475,14 @@ pub async fn execute_tool(
         "rest" => {
             let p = player::get_player_by_campaign(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
-            let rest_type = args["rest_type"].as_str().unwrap_or("short");
+            let rest = RestType::parse(required(args, "rest_type")?)
+                .ok_or_else(|| anyhow::anyhow!("rest_type must be 'short' or 'long'"))?;
 
-            world::refresh_abilities(pool, &p.id, "player", rest_type).await?;
+            world::refresh_abilities(pool, &p.id, "player", rest).await?;
 
             let active = companions::get_active_companions(pool, campaign_id).await?;
             for companion in &active {
-                world::refresh_abilities(pool, &companion.id, "companion", rest_type).await?;
+                world::refresh_abilities(pool, &companion.id, "companion", rest).await?;
             }
 
             if let Some(ref sc) = p.subclass {
@@ -412,7 +491,7 @@ pub async fn execute_tool(
                         fighter::restore_superiority_dice(pool, &p.id, "Battle Master").await?;
                     }
                     "Psi Warrior" => {
-                        if rest_type == "long" {
+                        if rest == RestType::Long {
                             fighter::restore_superiority_dice(pool, &p.id, "Psi Warrior").await?;
                         } else {
                             sqlx::query(
@@ -428,7 +507,7 @@ pub async fn execute_tool(
                 }
             }
 
-            if rest_type == "long" {
+            if rest == RestType::Long {
                 player::update_player_hp(pool, &p.id, p.max_hp).await?;
                 player::update_death_saves(pool, &p.id, 0, 0, true, false).await?;
                 spells_db::restore_all_spell_slots(pool, &p.id).await?;
@@ -441,7 +520,7 @@ pub async fn execute_tool(
                     .execute(pool)
                     .await?;
                 }
-                time::advance_time(pool, campaign_id, 8, "long rest").await?;
+                time::advance_time(pool, campaign_id, rest.steps(), "long rest").await?;
                 Ok(json!({
                     "message": "Long rest complete",
                     "hp_restored": p.max_hp - p.current_hp,
@@ -472,7 +551,7 @@ pub async fn execute_tool(
                     .await?;
                 }
 
-                time::advance_time(pool, campaign_id, 1, "short rest").await?;
+                time::advance_time(pool, campaign_id, rest.steps(), "short rest").await?;
                 Ok(json!({
                     "message": "Short rest complete",
                     "abilities_refreshed": "short_rest only"
@@ -529,53 +608,10 @@ pub async fn execute_tool(
             Ok(json!(new_time))
         }
 
-        // ── Events ────────────────────────────────────────────────────────────
-        "create_event_table" => {
-            let table = time::create_event_table(
-                pool, campaign_id,
-                args["name"].as_str().unwrap_or("Event Table"),
-                args["location_type"].as_str(),
-                args["trigger_type"].as_str().unwrap_or("manual"),
-                parse_i64(&args["trigger_chance"]).max(1),
-            ).await?;
-            Ok(json!({"table": table}))
-        }
-
-        "add_event_entry" => {
-            let table_id = args["table_id"].as_str().unwrap_or("");
-            let entry = time::add_event_entry(pool, table_id, campaign_id, args).await?;
-            Ok(json!({"entry": entry}))
-        }
-
-        "query_event_tables" => {
-            let tables = time::get_event_tables(pool, campaign_id).await?;
-            Ok(json!({"tables": tables}))
-        }
-
-        "trigger_event" => {
-            let entry_id = args["event_entry_id"].as_str().unwrap_or("");
-            let entry = time::get_event_entry(pool, entry_id).await?;
-            Ok(json!({"event": entry}))
-        }
-
-        // ── Session ───────────────────────────────────────────────────────────
-        "get_session_summaries" => {
-            let summaries = campaign::get_session_summaries(pool, campaign_id).await?;
-            Ok(json!({"summaries": summaries}))
-        }
-
-        "add_session_note" => {
-            let note = args["note"].as_str().unwrap_or("");
-            world::add_world_fact(
-                pool, campaign_id, Some("session_note"), "Session Note", note, None
-            ).await?;
-            Ok(json!({"message": "Session note saved"}))
-        }
-
         // ── Combat ────────────────────────────────────────────────────────────
         "start_combat" => {
             if let Ok(Some(_)) = crate::db::combat::get_active_encounter(pool, campaign_id).await {
-                return Ok(json!({"error": "Combat already active."}));
+                bail!("Combat is already under way. End your reply with [STATE:combat].");
             }
             let p = player::get_player_by_campaign(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
@@ -593,10 +629,11 @@ pub async fn execute_tool(
             };
 
             if raw_enemies.is_empty() {
-                return Ok(json!({"error": "No enemies provided to start_combat"}));
+                bail!("start_combat needs at least one enemy");
             }
 
-            crate::db::combat::start_combat(pool, campaign_id, &p, raw_enemies, raw_allies).await
+            crate::db::combat::start_combat(pool, campaign_id, &p, raw_enemies, raw_allies,
+                text(args, "started_by")).await
         }
 
         // ── Fighter ───────────────────────────────────────────────────────────
@@ -627,9 +664,6 @@ pub async fn execute_tool(
             Ok(json!({"superiority_dice": dice}))
         }
 
-        _ => {
-            tracing::warn!("Unknown tool called: {}", tool_name);
-            Ok(json!({"error": format!("Unknown tool: {}", tool_name)}))
-        }
+        _ => bail!("There is no tool called '{tool_name}'"),
     }
 }

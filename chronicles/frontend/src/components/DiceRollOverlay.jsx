@@ -103,22 +103,21 @@ export default function DiceRollOverlay({ rollRequest, onComplete }) {
     onComplete(result)
   }
 
-  const isSuccess = result !== null && rollRequest.dc !== null && result >= rollRequest.dc
-  const isCritical = result === 20
-  const isFumble = result === 1
+  // The backend decides the outcome the same way: roll plus modifier against the DC.
+  const modifier = rollRequest.modifier || 0
+  const total = result + modifier
+  const isSuccess = result !== null && total >= rollRequest.dc
+  const signed = `${modifier >= 0 ? '+' : '−'} ${Math.abs(modifier)}`
 
   const resultLabel = () => {
     if (result === null) return ''
-    if (isCritical) return '✦ Critical Success!'
-    if (isFumble) return '✗ Critical Failure!'
-    if (result >= rollRequest.dc) return '✓ Success'
-    return '✗ Failure'
+    const sum = modifier ? `${result} ${signed} = ${total}` : `${result}`
+    return `${sum} · ${isSuccess ? '✓ Success' : '✗ Failure'}`
   }
 
   const resultClass = () => {
     if (result === null) return 'pending'
-    if (isCritical || result >= rollRequest.dc) return 'success'
-    return 'failure'
+    return isSuccess ? 'success' : 'failure'
   }
 
   return (
@@ -129,7 +128,10 @@ export default function DiceRollOverlay({ rollRequest, onComplete }) {
           <div className="roll-title">Dice Roll Required</div>
           <div className="roll-skill">{rollRequest.skill}</div>
           {rollRequest.dc && (
-            <div className="roll-dc">Difficulty Class {rollRequest.dc}</div>
+            <div className="roll-dc">
+              Difficulty Class {rollRequest.dc}
+              {modifier !== 0 && <> · your modifier {signed} ({rollRequest.modifier_detail})</>}
+            </div>
           )}
           <div className="roll-reason">{rollRequest.reason}</div>
 

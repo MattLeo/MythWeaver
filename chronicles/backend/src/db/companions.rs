@@ -58,7 +58,7 @@ pub async fn get_active_companions(pool: &SqlitePool, campaign_id: &str) -> Resu
 }
 
 pub async fn update_companion(pool: &SqlitePool, id: &str, data: &serde_json::Value) -> Result<()> {
-    sqlx::query(
+    let found = sqlx::query(
         "UPDATE companions SET
             disposition = COALESCE(?, disposition),
             current_location_id = COALESCE(?, current_location_id),
@@ -73,7 +73,11 @@ pub async fn update_companion(pool: &SqlitePool, id: &str, data: &serde_json::Va
     .bind(data["notes"].as_str())
     .bind(id)
     .execute(pool)
-    .await?;
+    .await?
+    .rows_affected();
+    if found == 0 {
+        anyhow::bail!("No companion has the id '{id}'. Call query_companions to get it.");
+    }
 
     Ok(())
 }

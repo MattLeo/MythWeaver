@@ -1,75 +1,30 @@
 use serde_json::{json, Value};
-use crate::models::GameState;
+use crate::db::{quests, world::NPC_ROLES};
 
-pub fn tools_for_state(state: &GameState) -> Vec<Value> {
-    match state {
-        GameState::Exploration => exploration_tools(),
-        GameState::Combat      => combat_tools(),
-        GameState::Dialogue    => exploration_tools(),
-        GameState::Rest        => rest_tools(),
-        GameState::Leveling    => leveling_tools(),
-        GameState::Shopping    => shopping_tools(),
-    }
-}
-
-fn exploration_tools() -> Vec<Value> {
-    let mut tools = vec![];
+/// Every tool the storyteller has, in a fixed order. The list is the same in
+/// every mode: a tool the prompt asks for is then never missing, and changing
+/// the list between turns would throw away the prompt cache.
+pub fn storyteller_tools() -> Vec<Value> {
+    let mut tools = vec![request_roll_tool()];
     tools.extend(world_query_tools());
     tools.extend(world_write_tools());
     tools.extend(world_mutation_tools());
+    tools.extend(quest_tools());
     tools.extend(item_tools());
+    tools.push(open_shop_tool());
+    tools.push(start_combat_tool());
+    tools.extend(mechanical_tools());
+    tools.extend(ability_tools());
     tools.extend(companion_query_tools());
     tools.extend(time_tools());
-    tools.extend(session_tools());
     tools.extend(progression_tools());
     tools.extend(fighter_exploration_tools());
-    tools.extend(mechanical_tools());
-    tools.push(start_combat_tool());
     tools
 }
 
-fn combat_tools() -> Vec<Value> {
-    // Combat is now fully UI-driven. The model only initiates combat
-    // and awards XP after victory. Everything else is handled by the
-    // combat UI making direct API calls to the backend.
-    let mut tools = vec![];
-    tools.extend(world_query_tools());
-    tools.extend(session_tools());
-    tools.push(start_combat_tool());
-    tools.push(tool("award_experience",
-        "Award XP to the player after combat ends.",
-        json!({
-            "type": "object",
-            "properties": {
-                "amount": { "type": "integer" },
-                "reason": { "type": "string" }
-            },
-            "required": ["amount", "reason"]
-        })
-    ));
-    tools
-}
-
-fn rest_tools() -> Vec<Value> {
-    let mut tools = vec![];
-    tools.extend(ability_tools());
-    tools.extend(time_tools());
-    tools.extend(session_tools());
-    tools
-}
-
-fn leveling_tools() -> Vec<Value> {
-    vec![]
-}
-
-fn shopping_tools() -> Vec<Value> {
-    let mut tools = vec![];
-    tools.extend(world_query_tools());
-    tools.extend(item_tools());
-    tools.extend(world_mutation_tools());
-    tools.extend(session_tools());
-    tools.push(open_shop_tool());
-    tools
+/// Tools that only read, so a turn can call them without locking the save.
+pub fn is_read_only(name: &str) -> bool {
+    name.starts_with("query_") || name == "search_memory"
 }
 
 // ─── World Query ──────────────────────────────────────────────────────────────
@@ -96,14 +51,15 @@ fn world_query_tools() -> Vec<Value> {
                 "required": ["identifier"]
             })
         ),
-        tool("query_world_facts",
-            "Search canonized world lore by keyword.",
+        tool("search_memory",
+            "Search everything recorded about this campaign: people, places, promises, lore and past events. Use it when the scene packet does not cover something the player brings up.",
             json!({
                 "type": "object",
                 "properties": {
-                    "keyword": { "type": "string" }
+                    "query": { "type": "string", "description": "Names and words to look for" },
+                    "include_past": { "type": "boolean", "description": "Also return facts that are no longer true" }
                 },
-                "required": ["keyword"]
+                "required": ["query"]
             })
         ),
         /* -- Already being handled by query location 
@@ -157,7 +113,8 @@ fn world_write_tools() -> Vec<Value> {
                     "description": { "type": "string" },
                     "connected_to": { "type": "string", "description": "ID of location to connect to" },
                     "travel_notes": { "type": "string" },
-                    "notes": { "type": "string" }
+                    "notes": { "type": "string" },
+                    "confirm_new": { "type": "boolean", "description": "Set to true only after a similar name was reported and this is a different place" }
                 },
                 "required": ["name", "location_type", "description"]
             })
@@ -173,9 +130,11 @@ fn world_write_tools() -> Vec<Value> {
                     "description": { "type": "string" },
                     "personality": { "type": "string" },
                     "disposition": { "type": "string", "enum": ["friendly","neutral","unfriendly","hostile","allied"] },
-                    "location_id": { "type": "string" }
+                    "role": { "type": "string", "enum": NPC_ROLES, "description": "What they are in the world. Code uses it to decide how others react to what happens to them." },
+                    "location_id": { "type": "string" },
+                    "confirm_new": { "type": "boolean", "description": "Set to true only after a similar name was reported and this is a different person" }
                 },
-                "required": ["name", "description"]
+                "required": ["name", "description", "role"]
             })
         ),
         tool("add_world_fact",
@@ -199,7 +158,7 @@ fn world_write_tools() -> Vec<Value> {
 fn world_mutation_tools() -> Vec<Value> {
     vec![
         tool("update_npc",
-            "Update an NPC's disposition, location, alive status, or notes.",
+            "Update an NPC when the story changes them. A note is added to what is already known and never replaces it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -207,20 +166,22 @@ fn world_mutation_tools() -> Vec<Value> {
                     "disposition": { "type": "string", "enum": ["friendly","neutral","unfriendly","hostile","allied"] },
                     "location_id": { "type": "string" },
                     "is_alive": { "type": "boolean" },
-                    "notes": { "type": "string" }
+                    "role": { "type": "string", "enum": NPC_ROLES },
+                    "alias": { "type": "string", "description": "Another name this person goes by" },
+                    "note": { "type": "string", "description": "One new fact about them, as a full sentence" }
                 },
                 "required": ["npc_id"]
             })
         ),
         tool("update_location",
-            "Update a location's description, state, or notes.",
+            "Update a location when it changes. A note is added to what is already known and never replaces it.",
             json!({
                 "type": "object",
                 "properties": {
                     "location_id": { "type": "string" },
                     "description": { "type": "string" },
-                    "state": { "type": "string" },
-                    "notes": { "type": "string" }
+                    "state": { "type": "string", "description": "Its condition now, e.g. 'burned down'" },
+                    "note": { "type": "string", "description": "One new fact about it, as a full sentence" }
                 },
                 "required": ["location_id"]
             })
@@ -247,6 +208,49 @@ fn world_mutation_tools() -> Vec<Value> {
                     "reason":   { "type": "string",  "description": "Why currency is changing" }
                 },
                 "required": ["reason"]
+            })
+        ),
+    ]
+}
+
+// ─── Quests ───────────────────────────────────────────────────────────────────
+
+fn quest_tools() -> Vec<Value> {
+    vec![
+        tool("create_quest",
+            "Record a quest the player takes on, a promise they make, or a debt they owe or are owed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": quests::KINDS },
+                    "title": { "type": "string" },
+                    "description": { "type": "string", "description": "What has to happen, for whom, and by when" },
+                    "giver_npc_id": { "type": "string" }
+                },
+                "required": ["kind", "title", "description"]
+            })
+        ),
+        tool("update_quest",
+            "Record progress on an open quest, promise or debt, or close it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "quest_id": { "type": "string" },
+                    "status": { "type": "string", "enum": quests::STATUSES },
+                    "note": { "type": "string", "description": "What happened" }
+                },
+                "required": ["quest_id", "status", "note"]
+            })
+        ),
+        tool("resolve_consequence",
+            "End an active consequence listed in the scene packet, once the story has settled it. For example, after the player is arrested or cleared.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "consequence_id": { "type": "string" },
+                    "outcome": { "type": "string" }
+                },
+                "required": ["consequence_id", "outcome"]
             })
         ),
     ]
@@ -281,9 +285,11 @@ fn item_tools() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "item_id": { "type": "string" }
+                    "item_id": { "type": "string" },
+                    "how": { "type": "string", "enum": ["found","bought","gifted","reward","stolen"] },
+                    "from_npc_id": { "type": "string", "description": "Who it came from, if anyone" }
                 },
-                "required": ["item_id"]
+                "required": ["item_id", "how"]
             })
         ),
         tool("remove_item",
@@ -387,7 +393,6 @@ fn open_shop_tool() -> Value {
 
 fn mechanical_tools() -> Vec<Value> {
     vec![
-        request_roll_tool(),
         tool("apply_healing",
             "Heal the player from a non-combat source — potion, NPC healing, environmental effect. Cannot exceed max HP.",
             json!({
@@ -498,7 +503,7 @@ fn ability_tools() -> Vec<Value> {
             })
         ),
         tool("rest",
-            "Take a short or long rest. Long rest restores all HP, resets death saves, and refreshes all abilities.",
+            "Take a short or long rest. Restores what that rest restores and moves the clock by itself: 3 hours for a short rest, 24 for a long one.",
             json!({
                 "type": "object",
                 "properties": {
@@ -515,7 +520,7 @@ fn ability_tools() -> Vec<Value> {
 fn time_tools() -> Vec<Value> {
     vec![
         tool("advance_time",
-            "Advance time. Use steps=1 for short rest, steps=8 for long rest, steps=2-4 for travel.",
+            "Move the clock forward for travel, work or waiting. One step is 3 hours. Do not use it for rests: the rest tool moves the clock itself.",
             json!({
                 "type": "object",
                 "properties": {
@@ -523,76 +528,6 @@ fn time_tools() -> Vec<Value> {
                     "reason": { "type": "string" }
                 },
                 "required": ["steps", "reason"]
-            })
-        ),
-    ]
-}
-
-// ─── Events ───────────────────────────────────────────────────────────────────
-
-fn event_tools() -> Vec<Value> {
-    vec![
-        tool("create_event_table",
-            "Create a named event table for random encounters or world events.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string" },
-                    "location_type": { "type": "string" },
-                    "trigger_type": { "type": "string", "enum": ["travel","rest","time","location_enter","manual"] },
-                    "trigger_chance": { "type": "integer", "default": 30 }
-                },
-                "required": ["name", "trigger_type"]
-            })
-        ),
-        tool("add_event_entry",
-            "Add an event to an event table.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "table_id": { "type": "string" },
-                    "event_type": { "type": "string", "enum": ["encounter","environmental","world","discovery","personal"] },
-                    "title": { "type": "string" },
-                    "description": { "type": "string" },
-                    "weight": { "type": "integer", "default": 10 },
-                    "is_repeatable": { "type": "boolean", "default": true }
-                },
-                "required": ["table_id", "event_type", "title", "description"]
-            })
-        ),
-        tool("query_event_tables",
-            "List all event tables for this campaign.",
-            json!({ "type": "object", "properties": {} })
-        ),
-        tool("trigger_event",
-            "Manually trigger a specific event entry.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "event_entry_id": { "type": "string" }
-                },
-                "required": ["event_entry_id"]
-            })
-        ),
-    ]
-}
-
-// ─── Session ──────────────────────────────────────────────────────────────────
-
-fn session_tools() -> Vec<Value> {
-    vec![
-        tool("get_session_summaries",
-            "Get summaries of past sessions for continuity.",
-            json!({ "type": "object", "properties": {} })
-        ),
-        tool("add_session_note",
-            "Save an important note about this session.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "note": { "type": "string" }
-                },
-                "required": ["note"]
             })
         ),
     ]
@@ -606,17 +541,19 @@ fn start_combat_tool() -> Value {
         json!({
             "type": "object",
             "properties": {
+                "started_by": { "type": "string", "enum": ["player","enemy"], "description": "Who attacked first" },
                 "enemies": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
                             "enemy_name": { "type": "string" },
+                            "npc_id": { "type": "string", "description": "Their id if they are an existing NPC. If they fall, code records the death." },
                             "enemy_description": { "type": "string" },
                             "enemy_type": { 
                                 "type": "string", 
                                 "enum": ["humanoid_basic", "humanoid_ranged", "humanoid_magic", "beast"] ,
-                                "desciription":  "Determines combat behavior. humanoid_basic/beast = melee only. humanoid_ranged = ranged attacks. humanoid_magic = casts spells from spell_list."
+                                "description":  "Determines combat behavior. humanoid_basic/beast = melee only. humanoid_ranged = ranged attacks. humanoid_magic = casts spells from spell_list."
                             },
                             "enemy_hp": { "type": "integer" },
                             "enemy_ac": { "type": "integer" },
@@ -647,6 +584,7 @@ fn start_combat_tool() -> Value {
                         "type": "object",
                         "properties": {
                             "name": { "type": "string" },
+                            "npc_id": { "type": "string", "description": "Their id if they are an existing NPC" },
                             "description": { "type": "string" },
                             "hp": { "type": "integer" },
                             "ac": { "type": "integer" },
@@ -660,7 +598,7 @@ fn start_combat_tool() -> Value {
                     }
                 }
             },
-            "required": ["enemies"]
+            "required": ["enemies", "started_by"]
         })
     )
 }
@@ -695,16 +633,17 @@ fn fighter_exploration_tools() -> Vec<Value> {
 
 pub fn request_roll_tool() -> Value {
     tool("request_roll",
-        "Request a dice roll from the player for skill checks, saving throws, and ability checks.",
+        "Request a dice roll from the player for a skill check, saving throw or ability check. You set the difficulty. Code adds the character's modifier, decides success or failure, and returns the verdict. Request one roll at a time.",
         json!({
             "type": "object",
             "properties": {
                 "die": { "type": "string", "enum": ["d4","d6","d8","d10","d12","d20","d100"] },
                 "skill": { "type": "string", "description": "e.g. 'Perception', 'Stealth', 'Constitution saving throw'" },
                 "dc": { "type": "integer", "description": "Difficulty class" },
-                "reason": { "type": "string", "description": "Brief narrative reason for the roll" }
+                "reason": { "type": "string", "description": "Brief narrative reason for the roll" },
+                "lead_in": { "type": "string", "description": "One to three sentences of prose shown to the player before the roll, up to the moment of the attempt" }
             },
-            "required": ["die", "skill", "dc", "reason"]
+            "required": ["die", "skill", "dc", "reason", "lead_in"]
         })
     )
 }

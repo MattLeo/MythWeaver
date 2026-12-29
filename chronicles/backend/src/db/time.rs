@@ -29,6 +29,20 @@ pub async fn get_campaign_time(pool: &SqlitePool, campaign_id: &str) -> Result<O
     .await?)
 }
 
+const TIMES_OF_DAY: [&str; 8] = [
+    "dawn", "morning", "midday", "afternoon",
+    "dusk", "evening", "night", "deep_night",
+];
+
+/// The campaign clock as one number: 3-hour steps, 8 to a day.
+pub async fn now_step(pool: &SqlitePool, campaign_id: &str) -> Result<i64> {
+    Ok(get_campaign_time(pool, campaign_id).await?.map_or(8, |t| {
+        let index = TIMES_OF_DAY.iter().position(|&x| x == t.time_of_day).unwrap_or(1);
+        t.current_day * 8 + index as i64
+    }))
+}
+
+/// The only way time moves. Also releases consequences that have come due.
 pub async fn advance_time(
     pool: &SqlitePool,
     campaign_id: &str,
@@ -38,12 +52,7 @@ pub async fn advance_time(
     let current = get_campaign_time(pool, campaign_id).await?
         .ok_or_else(|| anyhow::anyhow!("No time record for campaign"))?;
 
-    let time_of_day_order = [
-        "dawn", "morning", "midday", "afternoon",
-        "dusk", "evening", "night", "deep_night"
-    ];
-
-    let current_idx = time_of_day_order
+    let current_idx = TIMES_OF_DAY
         .iter()
         .position(|&t| t == current.time_of_day)
         .unwrap_or(1);
@@ -52,7 +61,7 @@ pub async fn advance_time(
     let new_idx = (total_steps % 8) as usize;
     let days_passed = total_steps / 8;
     let new_day = current.current_day + days_passed;
-    let new_time = time_of_day_order[new_idx];
+    let new_time = TIMES_OF_DAY[new_idx];
 
     // Advance season every 90 days
     let new_season = match (new_day / 90) % 4 {
@@ -78,6 +87,8 @@ pub async fn advance_time(
     .bind(campaign_id)
     .execute(pool)
     .await?;
+
+    super::consequences::release_due(pool, campaign_id).await?;
 
     get_campaign_time(pool, campaign_id).await?
         .ok_or_else(|| anyhow::anyhow!("Failed to get updated time"))

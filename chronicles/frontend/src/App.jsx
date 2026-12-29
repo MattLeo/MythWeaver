@@ -60,6 +60,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [pendingRoll, setPendingRoll] = useState(null)
   const [error, setError] = useState(null)
+  const [failedTurn, setFailedTurn] = useState(null)
   const [levelUpAvailable, setLevelUpAvailable] = useState(false)
   const [levelUpResult, setLevelUpResult] = useState(null)
   const [showLevelUp, setShowLevelUp] = useState(false)
@@ -108,6 +109,9 @@ export default function App() {
             .map((m, i) => ({ role: m.role === 'user' ? 'player' : 'dm', content: m.content, tools_used: [], id: i }))
           setMessages(restored)
         }
+        // A roll that was still open when the page closed.
+        const owed = msgData.pending_roll
+        if (owed) setPendingRoll({ ...owed.roll, turnId: owed.turn_id })
       }
 
       setLevelUpAvailable(isLevelUpAvailable(campState.player))
@@ -358,15 +362,18 @@ export default function App() {
     await sendToBackend(campaign.id, session.id, content, gameState, null, player)
   }
 
-  const sendToBackend = async (campaignId, sessionId, content, gs, rollResult) => {
+  const sendToBackend = async (
+    campaignId, sessionId, content, gs, rollResult, who = player, turnId = api.newTurnId()
+  ) => {
+    setFailedTurn(null)
     try {
-      const result = await api.sendMessage({ campaignId, sessionId, content, gameState: gs, rollResult })
+      const result = await api.sendMessage({ turnId, campaignId, sessionId, content, gameState: gs, rollResult })
 
       if (result.type === 'roll_request') {
         if (result.opening_narrative && result.opening_narrative.trim()) {
           setMessages(m => [...m, { role: 'dm', content: result.opening_narrative, tools_used: [], id: Date.now() }])
         }
-        setPendingRoll(result.roll)
+        setPendingRoll({ ...result.roll, turnId: result.turn_id })
         setLoading(false)
         return
       }
@@ -377,7 +384,7 @@ export default function App() {
         }
 
         if (result.needs_initiative) {
-          const dexMod = Math.floor((player.dex - 10) / 2)
+          const dexMod = Math.floor((who.dex - 10) / 2)
           setCombatInitiativeBonus(dexMod)
           setShowCombat(true)
           setGameState('combat')
@@ -394,12 +401,14 @@ export default function App() {
         if (result.level_up_available) setLevelUpAvailable(true)
       }
     } catch (e) {
-      setMessages(m => [...m, {
-        role: 'dm',
-        content: 'The ancient magics waver… (Connection error — is the backend running?)',
-        tools_used: [],
-        id: Date.now()
-      }])
+      // A failed turn saves nothing, so sending it again under the same id is safe.
+      setFailedTurn({
+        message: e instanceof TypeError ? 'The game server cannot be reached. Is the backend running?' : e.message,
+        retry: () => {
+          setLoading(true)
+          sendToBackend(campaignId, sessionId, content, gs, rollResult, who, turnId)
+        },
+      })
     }
     setLoading(false)
   }
@@ -411,9 +420,11 @@ export default function App() {
     const roll = pendingRoll
     setPendingRoll(null)
     setLoading(true)
-    const rollMsg = `[Rolled ${roll.skill}: ${roll.die} = ${result}${roll.dc ? ` vs DC ${roll.dc}` : ''}]`
+    const modifier = roll.modifier || 0
+    const total = result + modifier
+    const rollMsg = `[${roll.skill}: ${result} ${modifier < 0 ? '' : '+'}${modifier} = ${total} vs DC ${roll.dc}. ${total >= roll.dc ? 'Success' : 'Failure'}]`
     setMessages(m => [...m, { role: 'player', content: rollMsg, id: Date.now() }])
-    await sendToBackend(campaign.id, session.id, `I rolled for ${roll.skill}.`, gameState, { die: roll.die, result, skill: roll.skill, dc: roll.dc })
+    await sendToBackend(campaign.id, session.id, `I rolled for ${roll.skill}.`, gameState, { die: roll.die, result, skill: roll.skill, dc: roll.dc }, player, roll.turnId)
   }
 
   // ── Session management ──────────────────────────────────────────────────────
@@ -428,7 +439,7 @@ export default function App() {
     await handleEndSession()
     setCampaign(null); setSession(null); setPlayer(null)
     setAbilities([]); setItems([]); setCompanions([])
-    setCampaignTime(null); setMessages([]); setPendingRoll(null)
+    setCampaignTime(null); setMessages([]); setPendingRoll(null); setFailedTurn(null)
     setGameState('exploration'); setLevelUpAvailable(false)
     setLevelUpResult(null); setShowLevelUp(false)
     setPhase(PHASE.TITLE)
@@ -527,6 +538,13 @@ export default function App() {
         onToggleSidebar={() => setSidebarOpen(o => !o)}
         sidebarOpen={sidebarOpen}
       />
+
+      {failedTurn && (
+        <div role="alert" style={{ position: 'fixed', bottom: '6rem', left: '50%', transform: 'translateX(-50%)', maxWidth: '90vw', background: '#9b2535', color: '#fff', padding: '.75rem 1.25rem', borderRadius: '3px', fontSize: '.85rem', zIndex: 90, display: 'flex', gap: '1rem', alignItems: 'center' }}>
+          <span>The story could not continue. Nothing was saved, so you can safely try again. ({failedTurn.message})</span>
+          <button className="btn-gold" onClick={failedTurn.retry}>Try again</button>
+        </div>
+      )}
 
       {pendingRoll && (
         <DiceRollOverlay rollRequest={pendingRoll} onComplete={handleRollComplete} />

@@ -91,9 +91,19 @@ pub async fn open_shop(
     .bind(shop_type)
     .execute(pool).await?;
 
+    // The storyteller proposes prices. Code applies what is going on in town.
+    let location_id: Option<String> = sqlx::query_scalar(
+        "SELECT current_location_id FROM players WHERE campaign_id = ?"
+    )
+    .bind(campaign_id)
+    .fetch_optional(pool).await?.flatten();
+    let (price_change, shortage) = super::consequences::shop_effects(
+        pool, campaign_id, location_id.as_deref()
+    ).await?;
+
     let mut seeded_items = vec![];
 
-    for item in &items {
+    for (index, item) in items.iter().enumerate() {
         let item_id = Uuid::new_v4().to_string();
         let name = item["name"].as_str().unwrap_or("Unknown Item");
         let description = item["description"].as_str().unwrap_or("");
@@ -108,7 +118,18 @@ pub async fn open_shop(
         let price_gp = item["price_gp"].as_i64().unwrap_or(0);
         let price_sp = item["price_sp"].as_i64().unwrap_or(0);
         let price_cp = item["price_cp"].as_i64().unwrap_or(0);
-        let quantity = item["quantity"].as_i64().unwrap_or(1);
+        let (price_pp, price_gp, price_sp, price_cp) =
+            adjust_price((price_pp, price_gp, price_sp, price_cp), price_change);
+        let mut quantity = item["quantity"].as_i64().unwrap_or(1).max(1);
+        if shortage > 0 {
+            quantity = quantity * (100 - shortage) / 100;
+            // Items sold one at a time run out for some and not for others.
+            let in_stock = (index as i64 * 37) % 100 >= shortage;
+            if quantity == 0 && !in_stock && !(index + 1 == items.len() && seeded_items.is_empty()) {
+                continue;
+            }
+            quantity = quantity.max(1);
+        }
         let rarity = item["rarity"].as_str().unwrap_or("common");
         let notes = item["notes"].as_str();
 
@@ -156,8 +177,34 @@ pub async fn open_shop(
         "shop_name": shop_name,
         "shop_type": shop_type,
         "item_count": seeded_items.len(),
+        "price_change_percent": price_change,
+        "stock_missing_percent": shortage,
         "items": seeded_items,
     }))
+}
+
+/// Changes a price by a percentage. Free items stay free, and nothing else
+/// drops below one copper.
+fn adjust_price(price: (i64, i64, i64, i64), percent: i64) -> (i64, i64, i64, i64) {
+    let (pp, gp, sp, cp) = price;
+    let total = pp * 1000 + gp * 100 + sp * 10 + cp;
+    if percent == 0 || total <= 0 {
+        return price;
+    }
+    let new = (total * (100 + percent) + 50).div_euclid(100).max(1);
+    (0, new / 100, new % 100 / 10, new % 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::adjust_price;
+
+    #[test]
+    fn prices_follow_the_town() {
+        assert_eq!(adjust_price((0, 2, 0, 0), 25), (0, 2, 5, 0));
+        assert_eq!(adjust_price((0, 0, 0, 1), -50), (0, 0, 0, 1));
+        assert_eq!(adjust_price((1, 5, 0, 0), 0), (1, 5, 0, 0));
+    }
 }
 
 // ─── Get shop state ───────────────────────────────────────────────────────────
@@ -262,6 +309,7 @@ pub async fn buy_item(
 
     let created_item = crate::db::items::create_item(pool, campaign_id, &item_data).await?;
     crate::db::items::give_item(pool, &created_item.id, "player", &player.id).await?;
+    crate::db::items::set_origin(pool, &created_item.id, "bought", None).await?;
 
     // Update shop stock
     sqlx::query(

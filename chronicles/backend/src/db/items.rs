@@ -125,16 +125,34 @@ pub async fn give_item(
     owner_type: &str,
     owner_id: &str,
 ) -> Result<()> {
-    sqlx::query(
+    let found = sqlx::query(
         "UPDATE items SET owner_type = ?, owner_id = ? WHERE id = ?"
     )
     .bind(owner_type)
     .bind(owner_id)
     .bind(item_id)
     .execute(pool)
-    .await?;
-
+    .await?
+    .rows_affected();
+    if found == 0 {
+        anyhow::bail!("No item has the id '{item_id}'. Call create_item first and use the id it returns.");
+    }
     Ok(())
+}
+
+/// Records how the player came by an item, so a theft differs from a gift.
+pub async fn set_origin(pool: &SqlitePool, item_id: &str, how: &str, from: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE items SET acquired_how = ?, acquired_from = ? WHERE id = ?")
+        .bind(how).bind(from).bind(item_id)
+        .execute(pool).await?;
+    Ok(())
+}
+
+/// Gets an item the player is carrying.
+pub async fn get_owned(pool: &SqlitePool, item_id: &str, player_id: &str) -> Result<Item> {
+    get_item(pool, item_id).await?
+        .filter(|i| i.owner_id.as_deref() == Some(player_id))
+        .ok_or_else(|| anyhow::anyhow!("The player has no item with the id '{item_id}'. Call query_items to get it."))
 }
 
 pub async fn remove_item(pool: &SqlitePool, item_id: &str, quantity: i64) -> Result<()> {

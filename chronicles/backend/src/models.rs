@@ -88,7 +88,8 @@ pub struct Player {
 
 impl Player {
     pub fn modifier(score: i64) -> i64 {
-        (score - 10) / 2
+        // Rounds down, so 9 gives -1 as in the 5e rules. Plain division gives 0.
+        (score - 10).div_euclid(2)
     }
 
     pub fn xp_threshold(level: i64) -> i64 {
@@ -471,6 +472,7 @@ pub struct Npc {
     pub current_location_id: Option<String>,
     pub is_alive: bool,
     pub is_hidden: bool,
+    pub role: Option<String>,
     pub notes: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -634,6 +636,31 @@ impl GameState {
     }
 }
 
+/// The one spelling of rests, shared by the `rest` tool and the ability refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestType {
+    Short,
+    Long,
+}
+
+impl RestType {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "short" | "short_rest" => Some(Self::Short),
+            "long" | "long_rest" => Some(Self::Long),
+            _ => None,
+        }
+    }
+
+    /// Time steps of 3 hours.
+    pub fn steps(self) -> i64 {
+        match self {
+            Self::Short => 1,
+            Self::Long => 8,
+        }
+    }
+}
+
 // ─── API Types ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -692,6 +719,9 @@ pub struct SendMessageRequest {
     pub content: String,
     pub game_state: Option<String>,
     pub roll_result: Option<RollResult>,
+    /// Made by the frontend, one per player action. Sending the same id again
+    /// resumes or repeats the answer to that turn and never plays it twice.
+    pub turn_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

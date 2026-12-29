@@ -2,19 +2,39 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 use tower_http::cors::{Any, CorsLayer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 mod api;
 mod db;
 mod llm;
 mod models;
+mod rules;
 mod tools;
+#[cfg(test)]
+#[allow(dead_code)]
+mod fake_llm;
+#[cfg(test)]
+mod tests;
 use llm::LlmClient;
 pub struct AppState {
     pub pool: sqlx::SqlitePool,
     pub llm: LlmClient,
+    /// One lock per campaign, so two turns never run at once in the same story.
+    pub turn_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Tells the background worker that there is something to do.
+    pub wake_worker: Arc<Notify>,
 }
+
+impl AppState {
+    pub fn turn_lock(&self, campaign_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.turn_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.entry(campaign_id.to_string()).or_default().clone()
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     dotenvy::dotenv().ok();
@@ -33,16 +53,19 @@ async fn main() -> anyhow::Result<()> {
     });
     let api_key = std::env::var("ANTHROPIC_API_KEY")
         .expect("ANTHROPIC_API_KEY must be set");
-    let model = std::env::var("LLM_MODEL")
-        .unwrap_or_else(|_| "inclusionai/ling-2.6-1t:free".to_string());
+    let storyteller = env_or("LLM_MODEL", llm::DEFAULT_STORYTELLER);
+    let background = env_or("LLM_BACKGROUND_MODEL", llm::DEFAULT_BACKGROUND);
+    let base_url = std::env::var("ANTHROPIC_BASE_URL").ok().filter(|v| !v.trim().is_empty());
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "3001".to_string())
         .parse::<u16>()
         .unwrap_or(3001);
     let pool = db::connect(&database_url).await?;
     db::run_migrations(&pool).await?;
-    let llm = LlmClient::new(api_key, model);
-    let app_state = Arc::new(AppState { pool, llm });
+    let llm = LlmClient::new(api_key, storyteller, background, base_url);
+    let wake_worker = Arc::new(Notify::new());
+    tokio::spawn(llm::agents::work(pool.clone(), llm.clone(), wake_worker.clone()));
+    let app_state = Arc::new(AppState { pool, llm, turn_locks: Mutex::default(), wake_worker });
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -118,12 +141,18 @@ async fn main() -> anyhow::Result<()> {
 
         .layer(cors)
         .with_state(app_state);
-    let addr = format!("0.0.0.0:{}", port);
+    // Only this computer can connect, because the API has no login. Set HOST to
+    // 0.0.0.0 to play from another device on your own network.
+    let addr = format!("{}:{}", env_or("HOST", "127.0.0.1"), port);
     tracing::info!("MythWeaver backend listening on {}", addr);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
+}
+
 async fn health_check() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({"status": "ok", "service": "mythweaver-backend"}))
 }

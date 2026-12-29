@@ -43,6 +43,7 @@ pub async fn list_campaigns(pool: &SqlitePool) -> Result<Vec<Campaign>> {
     .await?)
 }
 
+/// Notes from before the fact log existed. Read only: new facts go to `memory`.
 pub async fn get_story_journal(pool:&SqlitePool, campaign_id: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT story_journal FROM campaigns WHERE id = ?"
@@ -52,20 +53,6 @@ pub async fn get_story_journal(pool:&SqlitePool, campaign_id: &str) -> Result<Op
     .await?
     .flatten())
 }
-
-pub async fn update_story_journal(pool: &SqlitePool, campaign_id: &str, journal: &str
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE campaigns SET story_journal = ?, updated_at = datetime('now') WHERE id = ?"
-    )
-    .bind(journal)
-    .bind(campaign_id)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-
 
 // ─── Session ──────────────────────────────────────────────────────────────────
 
@@ -157,7 +144,7 @@ pub async fn save_message(
 
 pub async fn get_session_messages(pool: &SqlitePool, session_id: &str) -> Result<Vec<Message>> {
     let messages = sqlx::query_as::<_, Message>(
-        "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at ASC"
+        "SELECT * FROM messages WHERE session_id = ? ORDER BY rowid ASC"
     )
     .bind(session_id)
     .fetch_all(pool)
@@ -166,59 +153,71 @@ pub async fn get_session_messages(pool: &SqlitePool, session_id: &str) -> Result
     Ok(messages)
 }
 
-pub async fn get_recent_messages(pool: &SqlitePool, campaign_id: &str, limit: i64) -> Result<Vec<crate::models::Message>> {
-    Ok(sqlx::query_as::<_, crate::models::Message>(
-        "SELECT * FROM messages WHERE campaign_id = ?
-         ORDER BY created_at DESC LIMIT ?"
+/// A message with its position in the save. Timestamps only have whole seconds,
+/// so messages are always ordered by position.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Line {
+    pub position: i64,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+}
+
+/// Story messages after a position, oldest first, across every session.
+pub async fn story_after(pool: &SqlitePool, campaign_id: &str, position: i64) -> Result<Vec<Line>> {
+    Ok(sqlx::query_as::<_, Line>(
+        "SELECT rowid AS position, session_id, role, content FROM messages
+         WHERE campaign_id = ? AND rowid > ? AND role IN ('user', 'assistant') ORDER BY rowid"
     )
     .bind(campaign_id)
-    .bind(limit)
+    .bind(position)
     .fetch_all(pool)
     .await?)
 }
 
-// ─── Session Summaries ────────────────────────────────────────────────────────
-
-pub async fn save_session_summary(
-    pool: &SqlitePool,
-    campaign_id: &str,
-    session_id: &str,
-    summary: &str,
-) -> Result<SessionSummary> {
-    let id = Uuid::new_v4().to_string();
-
-    sqlx::query(
-        "INSERT INTO session_summaries (id, campaign_id, session_id, summary)
-         VALUES (?, ?, ?, ?)"
+pub async fn count_story(pool: &SqlitePool, campaign_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE campaign_id = ? AND role IN ('user', 'assistant')"
     )
-    .bind(&id)
     .bind(campaign_id)
-    .bind(session_id)
-    .bind(summary)
-    .execute(pool)
-    .await?;
-
-    Ok(SessionSummary {
-        id,
-        campaign_id: campaign_id.to_string(),
-        session_id: session_id.to_string(),
-        summary: summary.to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
-    })
+    .fetch_one(pool)
+    .await?)
 }
 
-pub async fn get_session_summaries(
-    pool: &SqlitePool,
-    campaign_id: &str,
-) -> Result<Vec<SessionSummary>> {
-    let summaries = sqlx::query_as::<_, SessionSummary>(
-        "SELECT * FROM session_summaries WHERE campaign_id = ? ORDER BY created_at ASC"
+/// Story messages after skipping the first few, oldest first.
+pub async fn story_from(pool: &SqlitePool, campaign_id: &str, skip: i64) -> Result<Vec<Line>> {
+    Ok(sqlx::query_as::<_, Line>(
+        "SELECT rowid AS position, session_id, role, content FROM messages
+         WHERE campaign_id = ? AND role IN ('user', 'assistant') ORDER BY rowid LIMIT -1 OFFSET ?"
     )
     .bind(campaign_id)
+    .bind(skip)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Deletes a campaign and everything that belongs to it, or nothing at all.
+pub async fn delete_campaign(pool: &SqlitePool, campaign_id: &str) -> Result<()> {
+    // Read the tables from the schema, so a new one can never be forgotten.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c
+         WHERE m.type = 'table' AND c.name = 'campaign_id'"
+    )
     .fetch_all(pool)
     .await?;
 
-    Ok(summaries)
+    let mut tx = pool.begin().await?;
+    // Rows refer to each other in both directions, so check that at the end.
+    sqlx::query("PRAGMA defer_foreign_keys = ON").execute(&mut *tx).await?;
+    for table in tables {
+        sqlx::query(&format!("DELETE FROM \"{table}\" WHERE campaign_id = ?"))
+            .bind(campaign_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM campaigns WHERE id = ?").bind(campaign_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 // ─── Player Notes ─────────────────────────────────────────────────────────────

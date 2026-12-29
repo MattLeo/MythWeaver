@@ -7,6 +7,7 @@ use rand::Rng;
 
 use crate::models::Player;
 use crate::db::companions::get_active_companions;
+use crate::db::world;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -28,6 +29,8 @@ pub struct CombatEncounter {
     pub attacks_made_this_action: i64,
     pub created_at: String,
     pub updated_at: String,
+    pub started_by: Option<String>,
+    pub location_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -56,6 +59,8 @@ pub struct CombatEnemy {
     pub enemy_type: String,
     pub spell_list_json: String,
     pub threat_json: String,
+    /// The person this fighter is in the world, if they have a record.
+    pub npc_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +108,7 @@ pub async fn start_combat(
     player: &Player,
     enemies_data: Vec<Value>,
     allies_data: Vec<Value>,
+    started_by: Option<&str>,
 ) -> Result<Value> {
     let encounter_id = Uuid::new_v4().to_string();
 
@@ -114,13 +120,16 @@ pub async fn start_combat(
             id, campaign_id, status, round_number, turn_index,
             player_rolled_initiative, actions_remaining, bonus_actions_remaining,
             reactions_remaining, attacks_remaining,
-            action_surge_available, action_surge_used, attacks_made_this_action
-        ) VALUES (?, ?, 'active', 1, 0, 0, 1, 1, 1, ?, ?, 0, 0)"
+            action_surge_available, action_surge_used, attacks_made_this_action,
+            started_by, location_id
+        ) VALUES (?, ?, 'active', 1, 0, 0, 1, 1, 1, ?, ?, 0, 0, ?, ?)"
     )
     .bind(&encounter_id)
     .bind(campaign_id)
     .bind(attacks_remaining)
     .bind(action_surge_available)
+    .bind(started_by)
+    .bind(&player.current_location_id)
     .execute(pool)
     .await?;
 
@@ -150,14 +159,15 @@ pub async fn start_combat(
                 participant_type, weapon_name,
                 max_hp, current_hp, armor_class, attack_bonus,
                 damage_die, damage_bonus, damage_type, initiative_score,
-                enemy_type, spell_list_json
-            ) VALUES (?, ?, ?, ?, ?, 'enemy', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                enemy_type, spell_list_json, npc_id
+            ) VALUES (?, ?, ?, ?, ?, 'enemy', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&enemy_id).bind(&encounter_id).bind(campaign_id)
         .bind(&name).bind(&desc).bind(&weapon_name)
         .bind(hp).bind(hp).bind(ac).bind(atk)
         .bind(&dmg_die).bind(dmg_bonus).bind(&dmg_type).bind(init_roll)
         .bind(&enemy_type).bind(&spell_list)
+        .bind(linked_npc(pool, campaign_id, &encounter_id, &enemy_data["npc_id"], &name).await?)
         .execute(pool).await?;
 
         participants.push(TurnParticipant {
@@ -185,13 +195,14 @@ pub async fn start_combat(
                 id, encounter_id, campaign_id, name, description,
                 participant_type, weapon_name,
                 max_hp, current_hp, armor_class, attack_bonus,
-                damage_die, damage_bonus, damage_type, initiative_score
-            ) VALUES (?, ?, ?, ?, ?, 'ally', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                damage_die, damage_bonus, damage_type, initiative_score, npc_id
+            ) VALUES (?, ?, ?, ?, ?, 'ally', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         .bind(&ally_id).bind(&encounter_id).bind(campaign_id)
         .bind(&name).bind(&desc).bind(&weapon_name)
         .bind(hp).bind(hp).bind(ac).bind(atk)
         .bind(&dmg_die).bind(dmg_bonus).bind(&dmg_type).bind(init_roll)
+        .bind(linked_npc(pool, campaign_id, &encounter_id, &ally_data["npc_id"], &name).await?)
         .execute(pool).await?;
 
         participants.push(TurnParticipant {
@@ -1286,7 +1297,7 @@ pub async fn attempt_flee(
     let success = total >= dc;
 
     if success {
-        end_combat(pool, campaign_id, "fled", 0).await?;
+        end_combat(pool, campaign_id, "fled").await?;
         return Ok(json!({
             "success": true,
             "roll": roll_val,
@@ -1358,19 +1369,96 @@ pub async fn attempt_flee(
 
 // ─── End combat ───────────────────────────────────────────────────────────────
 
+/// Ends the fight and carries its results into the world: people who fell are
+/// dead, survivors are hostile, and killings are recorded for the consequence
+/// engine. Everything is saved together.
 pub async fn end_combat(
-    pool: &SqlitePool,
+    main: &SqlitePool,
     campaign_id: &str,
     status: &str,
-    _xp: i64,
 ) -> Result<()> {
+    let tx = super::Tx::start(main).await?;
+    match settle_combat(tx.pool(), campaign_id, status).await {
+        Ok(()) => tx.commit().await,
+        Err(e) => { tx.rollback().await?; Err(e) }
+    }
+}
+
+async fn settle_combat(pool: &SqlitePool, campaign_id: &str, status: &str) -> Result<()> {
+    let Some(encounter) = get_active_encounter(pool, campaign_id).await? else {
+        return Ok(());   // already settled
+    };
     sqlx::query(
-        "UPDATE combat_encounters SET status = ?, updated_at = datetime('now')
-         WHERE campaign_id = ? AND status = 'active'"
+        "UPDATE combat_encounters SET status = ?, updated_at = datetime('now') WHERE id = ?"
     )
-    .bind(status).bind(campaign_id)
+    .bind(status).bind(&encounter.id)
     .execute(pool).await?;
-    Ok(())
+
+    let fighters = get_combat_enemies(pool, &encounter.id).await?;
+    let involved: Vec<String> = fighters.iter().filter_map(|f| f.npc_id.clone()).collect();
+    let witnessed = super::actions::anyone_watching(pool, campaign_id, &involved).await?
+        || fighters.iter().any(|f| f.is_alive);
+    let provoked = encounter.started_by.as_deref() == Some("enemy");
+
+    for fighter in &fighters {
+        let Some(npc_id) = &fighter.npc_id else { continue };
+        let Some(npc) = world::get_npc(pool, npc_id).await? else { continue };
+        let enemy = fighter.participant_type == "enemy";
+        if fighter.is_alive {
+            if enemy && npc.disposition != "hostile" {
+                world::update_npc(pool, campaign_id, npc_id, world::NpcChange {
+                    disposition: Some("hostile"), source: "code", ..Default::default()
+                }).await?;
+            }
+            continue;
+        }
+        if !npc.is_alive { continue; }
+        let how = if enemy {
+            format!("{} was killed in a fight with the player.", npc.name)
+        } else {
+            format!("{} died fighting at the player's side.", npc.name)
+        };
+        world::update_npc(pool, campaign_id, npc_id, world::NpcChange {
+            is_alive: Some(false), note: Some(&how), source: "code", ..Default::default()
+        }).await?;
+        if enemy {
+            super::actions::record(pool, campaign_id, super::actions::NewAction {
+                event_type: "killing",
+                target_npc_id: Some(npc_id),
+                target_name: Some(&npc.name),
+                deliberate: true,
+                succeeded: true,
+                witnessed,
+                provoked,
+                was_hostile: npc.disposition == "hostile",
+                description: &how,
+                source: "code",
+                ..Default::default()
+            }).await?;
+        }
+    }
+    super::actions::score_new(pool, campaign_id).await
+}
+
+/// The NPC record for a fighter: the id the storyteller gave, or an exact name.
+/// A looser match could kill the guard captain when a nameless guard falls.
+async fn linked_npc(
+    pool: &SqlitePool, campaign_id: &str, encounter_id: &str, id: &Value, name: &str,
+) -> Result<Option<String>> {
+    let given = match id.as_str() {
+        Some(id) => world::get_npc(pool, id).await?.filter(|n| n.campaign_id == campaign_id),
+        None => None,
+    };
+    let npc = match given {
+        Some(npc) => Some(npc),
+        None => world::find_npc_exact(pool, campaign_id, name).await?,
+    };
+    let Some(npc) = npc.filter(|n| n.is_alive) else { return Ok(None) };
+    let taken: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM combat_enemies WHERE encounter_id = ? AND npc_id = ?"
+    )
+    .bind(encounter_id).bind(&npc.id).fetch_one(pool).await?;
+    Ok((taken == 0).then_some(npc.id))
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────

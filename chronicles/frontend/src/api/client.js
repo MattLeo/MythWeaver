@@ -87,11 +87,18 @@ export async function getSessionMessages(campaignId, sessionId) {
 
 // ─── Messaging ────────────────────────────────────────────────────────────────
 
-export async function sendMessage({ campaignId, sessionId, content, gameState, rollResult }) {
+/** One id per player action. Sending the same id again never repeats the action. */
+export function newTurnId() {
+  // randomUUID is missing on pages served over plain http from another device.
+  return crypto.randomUUID?.() ?? `turn-${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+export async function sendMessage({ turnId, campaignId, sessionId, content, gameState, rollResult }) {
   const res = await fetch(`${BASE}/message`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      turn_id: turnId,
       campaign_id: campaignId,
       session_id: sessionId,
       content,
@@ -100,8 +107,8 @@ export async function sendMessage({ campaignId, sessionId, content, gameState, r
     })
   })
   if (!res.ok) {
-    const body = await res.text()
-    throw new Error(`Failed to send message (${res.status}): ${body}`)
+    const body = await res.json().catch(() => null)
+    throw new Error(body?.error || `The server answered with status ${res.status}`)
   }
   return res.json()
 }
