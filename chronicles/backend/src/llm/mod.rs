@@ -40,22 +40,42 @@ impl ChatMessage {
     pub fn blocks(blocks: Vec<Block>) -> Self { Self {role:"assistant".into(),content:None,blocks:Some(blocks),tool_results:None} }
     pub fn results(results: Vec<Value>) -> Self { Self {role:"user".into(),content:None,blocks:None,tool_results:Some(results)} }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Block {
-    #[serde(rename="type")] pub kind: String,
-    #[serde(skip_serializing_if="Option::is_none")] pub text: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")] pub id: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")] pub name: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")] pub input: Option<Value>,
+/// Opaque provider block: preserve every field (including signatures and
+/// redacted data) across the durable checkpoint and subsequent API requests.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Block(Value);
+impl std::fmt::Debug for Block {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.debug_struct("Block").field("kind",&self.kind()).finish_non_exhaustive()
+    }
+}
+impl Block {
+    fn kind(&self)->&str{self.0["type"].as_str().unwrap_or("")}
+    fn text(&self)->Option<&str>{
+        if self.kind()=="text"{self.0["text"].as_str()}else{None}
+    }
+    fn tool_call(&self)->Option<ToolCall>{
+        if self.kind()!="tool_use"{return None;}
+        Some(ToolCall{id:self.0["id"].as_str()?.into(),name:self.0["name"].as_str()?.into(),input:self.0.get("input")?.clone()})
+    }
+    fn is_thinking(&self)->bool{matches!(self.kind(),"thinking"|"redacted_thinking")}
+    fn missing_thinking_fields(&self)->bool{
+        match self.kind(){
+            "thinking"=>!self.0["thinking"].is_string()||!self.0["signature"].as_str().is_some_and(|v|!v.is_empty()),
+            "redacted_thinking"=>!self.0["data"].as_str().is_some_and(|v|!v.is_empty()),
+            _=>false,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall { pub id: String, pub name: String, pub input: Value }
 #[derive(Debug, Clone)]
 pub struct Completion { pub blocks: Vec<Block>, pub stop_reason: String }
 impl Completion {
-    pub fn text(&self) -> String { self.blocks.iter().filter_map(|b|b.text.as_deref()).collect::<Vec<_>>().join("\n") }
+    pub fn text(&self) -> String { self.blocks.iter().filter_map(Block::text).collect::<Vec<_>>().join("\n") }
     pub fn calls(&self) -> Vec<ToolCall> {
-        self.blocks.iter().filter(|b|b.kind=="tool_use").filter_map(|b|Some(ToolCall{id:b.id.clone()?,name:b.name.clone()?,input:b.input.clone()?})).collect()
+        self.blocks.iter().filter_map(Block::tool_call).collect()
     }
 }
 impl LlmClient {
@@ -86,13 +106,13 @@ impl LlmClient {
         let response=match &self.provider {
             Provider::Fake => return Ok(fake_completion(rules,messages)),
             Provider::Anthropic => {
-                let msgs:Vec<Value>=messages.iter().map(|m|{
-                    if let Some(r)=&m.tool_results {json!({"role":"user","content":r})}
-                    else if let Some(b)=&m.blocks {json!({"role":"assistant","content":b})}
-                    else {json!({"role":m.role,"content":m.content.as_deref().unwrap_or("")})}
-                }).collect();
+                let (msgs,recover_legacy)=anthropic_messages(messages,&self.model)?;
                 let system=if context.is_empty(){json!(rules)}else{json!([{"type":"text","text":rules,"cache_control":{"type":"ephemeral"}},{"type":"text","text":context}])};
                 let mut body=json!({"model":self.model,"max_tokens":self.max_tokens,"system":system,"messages":msgs});
+                if recover_legacy {
+                    tracing::warn!(model=%self.model,"Resuming legacy checkpoint without missing thinking data; existing tool results retained");
+                    body["thinking"]=json!({"type":"disabled"});
+                }
                 if !tools.is_empty(){body["tools"]=json!(tools.iter().map(|t|json!({"name":t["function"]["name"],"description":t["function"]["description"],"input_schema":t["function"]["parameters"]})).collect::<Vec<_>>());}
                 self.client.post("https://api.anthropic.com/v1/messages").header("x-api-key",&self.api_key).header("anthropic-version","2023-06-01").json(&body).send().await?
             }
@@ -101,8 +121,8 @@ impl LlmClient {
                 for m in messages {
                     if let Some(r)=&m.tool_results {for t in r {msgs.push(json!({"role":"tool","tool_call_id":t["tool_use_id"],"content":t["content"]}));}}
                     else if let Some(b)=&m.blocks {
-                        let text=b.iter().filter_map(|v|v.text.as_deref()).collect::<Vec<_>>().join("\n");
-                        let calls:Vec<_>=b.iter().filter(|v|v.kind=="tool_use").map(|v|json!({"id":v.id,"type":"function","function":{"name":v.name,"arguments":v.input.as_ref().map(Value::to_string).unwrap_or_else(||"{}".into())}})).collect();
+                        let text=b.iter().filter_map(Block::text).collect::<Vec<_>>().join("\n");
+                        let calls:Vec<_>=b.iter().filter_map(Block::tool_call).map(|v|json!({"id":v.id,"type":"function","function":{"name":v.name,"arguments":v.input.to_string()}})).collect();
                         let mut msg=json!({"role":"assistant","content":text});
                         if !calls.is_empty(){msg["tool_calls"]=json!(calls);}
                         msgs.push(msg);
@@ -143,8 +163,8 @@ impl LlmClient {
             Provider::Compatible{..}=>{
                 let choice=&body["choices"][0]; let m=&choice["message"];
                 let mut blocks=vec![];
-                if let Some(t)=m["content"].as_str(){blocks.push(Block{kind:"text".into(),text:Some(t.into()),id:None,name:None,input:None});}
-                if let Some(calls)=m["tool_calls"].as_array(){for c in calls {blocks.push(Block{kind:"tool_use".into(),text:None,id:Some(c["id"].as_str().context("missing tool ID")?.into()),name:Some(c["function"]["name"].as_str().context("missing tool name")?.into()),input:Some(serde_json::from_str(c["function"]["arguments"].as_str().context("missing tool arguments")?)?)});}}
+                if let Some(t)=m["content"].as_str(){blocks.push(Block(json!({"type":"text","text":t})));}
+                if let Some(calls)=m["tool_calls"].as_array(){for c in calls {blocks.push(Block(json!({"type":"tool_use","id":c["id"].as_str().context("missing tool ID")?,"name":c["function"]["name"].as_str().context("missing tool name")?,"input":serde_json::from_str::<Value>(c["function"]["arguments"].as_str().context("missing tool arguments")?)?})));}}
                 Completion{blocks,stop_reason:choice["finish_reason"].as_str().unwrap_or("").into()}
             }
         };
@@ -159,6 +179,27 @@ impl LlmClient {
     }
 }
 
+
+/// Old checkpoints lost the signed fields irreversibly. Haiku 5.5 allows
+/// thinking to be disabled, so omit all thinking blocks for that interrupted
+/// turn only. Leave calls/results intact and never invent signatures or replay
+/// committed mutations. Other models fail closed rather than guessing support.
+fn anthropic_messages(messages:&[ChatMessage],model:&str)->Result<(Vec<Value>,bool)>{
+    let legacy=messages.iter().filter_map(|m|m.blocks.as_ref()).flatten().any(Block::missing_thinking_fields);
+    if legacy&&!model.starts_with("claude-haiku-5-5"){
+        return Err(anyhow!("Legacy checkpoint is missing signed thinking data. Inspect committed actions before abandoning this turn, or resume with a compatible model."));
+    }
+    let mut msgs=Vec::with_capacity(messages.len());
+    for m in messages{
+        if let Some(r)=&m.tool_results{msgs.push(json!({"role":"user","content":r}));}
+        else if let Some(b)=&m.blocks{
+            let blocks:Vec<&Block>=b.iter().filter(|v|!legacy||!v.is_thinking()).collect();
+            if blocks.is_empty(){return Err(anyhow!("Legacy checkpoint contains an empty assistant message after removing unavailable thinking data"));}
+            msgs.push(json!({"role":"assistant","content":blocks}));
+        }else{msgs.push(json!({"role":m.role,"content":m.content.as_deref().unwrap_or("")}));}
+    }
+    Ok((msgs,legacy))
+}
 
 // Extract only the conventional error message and redact the configured key.
 // Providers may include user-supplied text in errors; never log their full body.
@@ -183,7 +224,7 @@ fn fake_completion(rules:&str,messages:&[ChatMessage])->Completion {
         let _=messages;
         "The lantern flickers in the quiet room. The world waits for your next move."
     };
-    Completion{blocks:vec![Block{kind:"text".into(),text:Some(text.into()),id:None,name:None,input:None}],stop_reason:"end_turn".into()}
+    Completion{blocks:vec![Block(json!({"type":"text","text":text}))],stop_reason:"end_turn".into()}
 }
 #[cfg(test)] mod fake_tests {
     use super::*;
@@ -198,5 +239,35 @@ mod diagnostic_tests {
         assert_eq!(provider_error_detail(&json!({"error":{"message":"Invalid secret-key\n"}}),"secret-key"),"Invalid [REDACTED]");
         assert_eq!(provider_error_detail(&json!({"error":{"message":"x".repeat(1500)}}),""), "x".repeat(1000));
         assert_eq!(provider_error_detail(&json!({"unrelated":"private"}),""),"No structured error message returned");
+    }
+}
+
+#[cfg(test)]
+mod thinking_tests{
+    use super::*;
+    fn checkpoint(blocks:Value)->Vec<ChatMessage>{
+        let messages=vec![ChatMessage::user("fixture"),ChatMessage::blocks(serde_json::from_value(blocks).unwrap()),ChatMessage::results(vec![json!({"type":"tool_result","tool_use_id":"toolu_test","content":"ok"})])];
+        serde_json::from_str(&serde_json::to_string(&messages).unwrap()).unwrap()
+    }
+    #[test]
+    fn signed_blocks_roundtrip_without_modification(){
+        let blocks=json!([{"type":"thinking","thinking":"","signature":"fixture-signature"},{"type":"redacted_thinking","data":"fixture-data"},{"type":"text","text":"Visible text","citations":null},{"type":"tool_use","id":"toolu_test","name":"query_location","input":{"identifier":"test"}}]);
+        let messages=checkpoint(blocks.clone());
+        let (out,legacy)=anthropic_messages(&messages,"claude-haiku-5-5").unwrap();
+        assert!(!legacy);
+        assert_eq!(out[1]["content"],blocks);
+        let completion=Completion{blocks:messages[1].blocks.clone().unwrap(),stop_reason:"tool_use".into()};
+        assert_eq!(completion.text(),"Visible text");assert_eq!(completion.calls()[0].id,"toolu_test");
+    }
+    #[test]
+    fn legacy_haiku_recovery_preserves_tool_receipts(){
+        let blocks=json!([{"type":"thinking"},{"type":"redacted_thinking"},{"type":"tool_use","id":"toolu_test","name":"query_location","input":{"identifier":"test"}}]);
+        let messages=checkpoint(blocks.clone());
+        let (out,legacy)=anthropic_messages(&messages,"claude-haiku-5-5").unwrap();
+        assert!(legacy);
+        assert_eq!(out[1]["content"],json!([blocks[2].clone()]));
+        assert_eq!(out[2]["content"][0]["tool_use_id"],"toolu_test");
+        assert_eq!(serde_json::to_value(&messages[1].blocks).unwrap(),blocks);
+        assert!(anthropic_messages(&messages,"other-model").is_err());
     }
 }
