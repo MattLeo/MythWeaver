@@ -39,6 +39,8 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(3001);
     let pool = db::connect(&database_url).await?;
     db::run_migrations(&pool).await?;
+    llm::chronicler::recover(&pool).await?;
+    tokio::spawn(llm::chronicler::work(pool.clone(),llm.clone()));
     let app_state = Arc::new(AppState { pool, llm, dm_lock: tokio::sync::Mutex::new(()) });
     let cors = CorsLayer::new()
         .allow_origin(Any)

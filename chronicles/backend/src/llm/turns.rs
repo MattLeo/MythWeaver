@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 use crate::{AppState,db::{campaign,player,time,combat,shop},models::{SendMessageRequest,GameState},tools};
-use super::{ChatMessage,ToolCall,dice::{self,RollRequest},executor,memory,prompt,planner,simulation,embeddings};
+use super::{ChatMessage,ToolCall,dice::{self,RollRequest},executor,memory,prompt,planner,simulation,embeddings,packet,chronicler,consequences};
 
 const MAX_ITERATIONS:usize=10;
 #[derive(Clone, Serialize, Deserialize)]
@@ -139,6 +139,7 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
     }else{None};
     if let Some(t)=&existing {
         if t.session_id!=*sid{return Err(anyhow!("Turn belongs to another session"));}
+        if req.roll_result.is_none() && t.input!=req.content{return Err(anyhow!("Request ID reused with different input"));}
         if t.status=="abandoned" {return Err(anyhow!("Turn was abandoned; start a new request"));}
         if t.status=="complete" {
             if req.roll_result.is_none() && t.input!=req.content{return Err(anyhow!("Request ID reused with different input"));}
@@ -177,13 +178,14 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
         // Initialize/synchronize the simulation clock before constructing current scene context.
         let mut world_tx=pool.begin().await?;
         simulation::tick(&mut *world_tx,cid,&id).await?;
+        consequences::tick(&mut *world_tx,cid,&id).await?;
         world_tx.commit().await?;
         let camp_time=time::get_campaign_time(pool,cid).await?;
         let journal=campaign::get_story_journal(pool,cid).await?;
         let system=prompt::build_system_prompt(&p,camp_time.as_ref(),journal.as_deref());
         let mut messages=memory::history(pool,sid).await?;
         messages.push(ChatMessage::user(&req.content));
-        let cp=Checkpoint{rules:system.cacheable.into(),context:format!("{}\n{}",system.dynamic,memory::context(pool,&p,&req.content).await?),messages,queue:vec![],results:vec![],roll:None,iterations:0,tools_used:vec![],plan:None,planned_roll:false,check_resolved:false};
+        let cp=Checkpoint{rules:system.cacheable.into(),context:format!("{}\n{}\n{}",system.dynamic,packet::build(pool,&p,&req.content).await?,memory::context(pool,&p,&req.content).await?),messages,queue:vec![],results:vec![],roll:None,iterations:0,tools_used:vec![],plan:None,planned_roll:false,check_resolved:false};
         let mut tx=pool.begin().await?;
         sqlx::query("INSERT INTO ai_turns(id,campaign_id,session_id,input,status,checkpoint) VALUES(?,?,?,?,'running',?)").bind(&id).bind(cid).bind(sid).bind(&req.content).bind(serde_json::to_string(&cp)?).execute(&mut *tx).await?;
         if !req.content.starts_with("[COMBAT RESOLVED"){sqlx::query("INSERT INTO messages(id,session_id,campaign_id,role,content) VALUES(?,?,?,'user',?)").bind(Uuid::new_v4().to_string()).bind(sid).bind(cid).bind(&req.content).execute(&mut *tx).await?;}
@@ -241,6 +243,7 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
                 if v.get("error").is_some(){return Err(anyhow!("{}",v["error"]));}
                 if matches!(call.name.as_str(),"advance_time"|"rest"){
                     let developments=simulation::tick(&mut *tx,cid,&id).await?;
+                    consequences::tick(&mut *tx,cid,&id).await?;
                     if !developments.is_empty(){v["world_developments"]=json!(developments);}
                 }
                 Ok::<Value,anyhow::Error>(v)
@@ -295,6 +298,7 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
         sqlx::query("INSERT INTO messages(id,session_id,campaign_id,role,content,tool_calls) VALUES(?,?,?,'assistant',?,?)").bind(Uuid::new_v4().to_string()).bind(sid).bind(cid).bind(&narrative).bind(serde_json::to_string(&cp.tools_used)?).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO campaign_events(campaign_id,turn_id,event_type,payload) VALUES(?,?,'scene_resolved',?)").bind(cid).bind(&id).bind(json!({"player_action":original,"narrative":narrative}).to_string()).execute(&mut *tx).await?;
         sqlx::query("UPDATE ai_turns SET status='complete',response=? WHERE id=?").bind(response.to_string()).bind(&id).execute(&mut *tx).await?;
+        chronicler::enqueue(&mut *tx,cid,&id).await?;
         tx.commit().await?;
         let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM ai_turns WHERE campaign_id=? AND status='complete'").bind(cid).fetch_one(pool).await?;
         if let Some(embedding)=embeddings::Embeddings::configured(){
@@ -324,7 +328,7 @@ mod integration_tests{
     use super::*;
     async fn db()->SqlitePool{
         let pool=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        for sql in [include_str!("../../migrations/001_initial_schema.sql"),include_str!("../../migrations/005_ai_turns.sql"),include_str!("../../migrations/006_ai_simulation.sql")]{
+        for sql in [include_str!("../../migrations/001_initial_schema.sql"),include_str!("../../migrations/005_ai_turns.sql"),include_str!("../../migrations/006_ai_simulation.sql"),include_str!("../../migrations/007_story_framework.sql")]{
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO campaigns(id,name) VALUES('c','Campaign'); INSERT INTO campaign_time(id,campaign_id,current_day) VALUES('t','c',1); INSERT INTO players(id,campaign_id,name,race,class,background,cha,level) VALUES('p','c','Hero','Human','Bard','Sage',14,2);").execute(&pool).await.unwrap();
@@ -355,6 +359,34 @@ mod integration_tests{
         assert_eq!(state,(2,3,"completed".into()));
         let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM campaign_events").fetch_one(&pool).await.unwrap();
         assert_eq!(count,2);
+    }
+    #[tokio::test]
+    async fn consequence_applies_once_and_changes_shop_seed() {
+        let pool=db().await;
+        sqlx::query("INSERT INTO locations(id,campaign_id,name,description) VALUES('loc','c','Town','Town'); UPDATE players SET current_location_id='loc' WHERE id='p'; INSERT INTO sessions(id,campaign_id) VALUES('s','c'); INSERT INTO ai_turns(id,campaign_id,session_id,input,status,checkpoint,response) VALUES('turn','c','s','action','complete','{}','{}');").execute(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        chronicler::enqueue(&mut *tx,"c","turn").await.unwrap();
+        chronicler::enqueue(&mut *tx,"c","turn").await.unwrap();
+        let jobs:i64=sqlx::query_scalar("SELECT COUNT(*) FROM chronicle_jobs").fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(jobs,1);
+        let when=consequences::now(&mut *tx,"c").await.unwrap();
+        let proposal=consequences::Proposal{kind:"price_change".into(),description:"Supplies disrupted".into(),evidence:"The town's supplies were disrupted.".into(),npc_id:None,disposition:None,amount:90,delay_days:0,duration_days:2};
+        assert!(consequences::propose(&mut *tx,"c","turn",Some("loc"),when,&proposal).await.unwrap());
+        assert!(!consequences::propose(&mut *tx,"c","turn",Some("loc"),when,&proposal).await.unwrap());
+        consequences::tick(&mut *tx,"c","turn").await.unwrap();
+        consequences::tick(&mut *tx,"c","turn").await.unwrap();
+        let events:i64=sqlx::query_scalar("SELECT COUNT(*) FROM campaign_events WHERE event_type='consequence_changed'").fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(events,1);
+        let opened=shop::open_shop_on(&mut *tx,"c","Merchant","general",None,vec![json!({"name":"Rope","item_type":"wondrous","price_gp":10,"quantity":4})]).await.unwrap();
+        assert_eq!(opened["price_change_percent"],50);
+        let price:(i64,i64)=sqlx::query_as("SELECT price_pp,price_gp FROM shop_items").fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(price,(1,5));
+        tx.commit().await.unwrap();
+        sqlx::query("UPDATE campaign_time SET current_day=4 WHERE campaign_id='c'").execute(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        consequences::tick(&mut *tx,"c","turn").await.unwrap();
+        assert_eq!(consequences::market(&mut *tx,"c").await.unwrap(),(0,0));
+        tx.commit().await.unwrap();
     }
     #[tokio::test]
     async fn persisted_effect_consumed_only_on_commit(){

@@ -106,6 +106,7 @@ pub async fn open_shop_on(
     .execute(&mut *pool).await?;
 
     let mut seeded_items = vec![];
+    let (price_change,shortage)=crate::llm::consequences::market(pool,campaign_id).await?;
 
     for item in &items {
         let item_id = Uuid::new_v4().to_string();
@@ -122,7 +123,8 @@ pub async fn open_shop_on(
         let price_gp = item["price_gp"].as_i64().unwrap_or(0);
         let price_sp = item["price_sp"].as_i64().unwrap_or(0);
         let price_cp = item["price_cp"].as_i64().unwrap_or(0);
-        let quantity = item["quantity"].as_i64().unwrap_or(1);
+        let quantity = crate::llm::consequences::adjusted_stock(item["quantity"].as_i64().unwrap_or(1),shortage);
+        let (price_pp,price_gp,price_sp,price_cp)=if price_change==0{(price_pp,price_gp,price_sp,price_cp)}else{crate::llm::consequences::adjusted_price(price_pp,price_gp,price_sp,price_cp,price_change)};
         let rarity = item["rarity"].as_str().unwrap_or("common");
         let notes = item["notes"].as_str();
 
@@ -170,6 +172,8 @@ pub async fn open_shop_on(
         "shop_name": shop_name,
         "shop_type": shop_type,
         "item_count": seeded_items.len(),
+        "price_change_percent":price_change,
+        "shortage_percent":shortage,
         "items": seeded_items,
     }))
 }

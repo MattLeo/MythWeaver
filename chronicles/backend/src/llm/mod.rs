@@ -11,9 +11,12 @@ pub mod dice;
 pub mod embeddings;
 pub mod simulation;
 pub mod planner;
+pub mod packet;
+pub mod chronicler;
+pub mod consequences;
 
 #[derive(Clone)]
-enum Provider { Anthropic, Compatible { url: String } }
+enum Provider { Anthropic, Compatible { url: String }, Fake }
 
 #[derive(Clone)]
 pub struct LlmClient {
@@ -59,6 +62,7 @@ impl LlmClient {
     pub fn from_env() -> Result<Self> {
         let kind=std::env::var("LLM_PROVIDER").unwrap_or_else(|_|"anthropic".into());
         let (provider, key_var, default_url)=match kind.as_str() {
+            "fake" => (Provider::Fake,"LLM_API_KEY",""),
             "anthropic" => (Provider::Anthropic,"ANTHROPIC_API_KEY",""),
             "openai" => (Provider::Compatible{url:String::new()},"OPENAI_API_KEY","https://api.openai.com/v1/chat/completions"),
             "openrouter" => (Provider::Compatible{url:String::new()},"OPENROUTER_API_KEY","https://openrouter.ai/api/v1/chat/completions"),
@@ -68,8 +72,8 @@ impl LlmClient {
         };
         let provider=match provider { Provider::Compatible{..} => Provider::Compatible{url:std::env::var("LLM_ENDPOINT").unwrap_or_else(|_|default_url.into())}, p=>p };
         let api_key=std::env::var(key_var).unwrap_or_default();
-        if api_key.is_empty() && !matches!(kind.as_str(),"ollama"|"compatible") {return Err(anyhow!("{} must be set",key_var));}
-        let model=std::env::var("LLM_MODEL").context("Set LLM_MODEL to a model supported by LLM_PROVIDER")?;
+        if api_key.is_empty() && !matches!(kind.as_str(),"ollama"|"compatible"|"fake") {return Err(anyhow!("{} must be set",key_var));}
+        let model=if kind=="fake" {"offline-test".into()} else {std::env::var("LLM_MODEL").context("Set LLM_MODEL to a model supported by LLM_PROVIDER")?};
         let max_tokens=std::env::var("LLM_MAX_TOKENS").ok().and_then(|v|v.parse().ok()).unwrap_or(2048);
         Ok(Self{client:Client::builder().timeout(Duration::from_secs(120)).build()?,api_key,model,provider,max_tokens})
     }
@@ -80,6 +84,7 @@ impl LlmClient {
     }
     pub async fn complete(&self, rules:&str, context:&str, messages:&[ChatMessage], tools:&[Value]) -> Result<Completion> {
         let response=match &self.provider {
+            Provider::Fake => return Ok(fake_completion(rules,messages)),
             Provider::Anthropic => {
                 let msgs:Vec<Value>=messages.iter().map(|m|{
                     if let Some(r)=&m.tool_results {json!({"role":"user","content":r})}
@@ -114,6 +119,7 @@ impl LlmClient {
         if !status.is_success(){return Err(anyhow!("LLM provider returned HTTP {}",status));}
         let body:Value=response.json().await?;
         let completion=match &self.provider {
+            Provider::Fake=>unreachable!(),
             Provider::Anthropic=>Completion{blocks:serde_json::from_value(body["content"].clone())?,stop_reason:body["stop_reason"].as_str().unwrap_or("").into()},
             Provider::Compatible{..}=>{
                 let choice=&body["choices"][0]; let m=&choice["message"];
@@ -132,4 +138,23 @@ impl LlmClient {
         if !r.calls().is_empty(){return Err(anyhow!("Text-only model attempted tool use"));}
         let text=r.text(); if text.trim().is_empty(){return Err(anyhow!("Empty narrative"));} Ok(text)
     }
+}
+
+// Offline predictable fixture for smoke tests; not intended as a storyteller.
+fn fake_completion(rules:&str,messages:&[ChatMessage])->Completion {
+    let text=if rules.contains("non-mutating D&D director"){
+        r#"{"intent":"other","situation":"Offline test scene","action":{"type":"narrate"}}"#
+    }else if rules.contains("background chronicler"){
+        r#"{"facts":[],"consequences":[]}"#
+    }else if rules.contains("historical chapter"){
+        "The test scenes passed without changes."
+    }else{
+        let _=messages;
+        "The lantern flickers in the quiet room. The world waits for your next move."
+    };
+    Completion{blocks:vec![Block{kind:"text".into(),text:Some(text.into()),id:None,name:None,input:None}],stop_reason:"end_turn".into()}
+}
+#[cfg(test)] mod fake_tests {
+    use super::*;
+    #[test] fn offline_roles(){let r=fake_completion("non-mutating D&D director",&[]);assert!(serde_json::from_str::<Value>(&r.text()).is_ok());assert_eq!(fake_completion("background chronicler",&[]).text(),r#"{"facts":[],"consequences":[]}"#);}
 }

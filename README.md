@@ -143,6 +143,41 @@ Effect consumption and the stored result are committed together.
   optional rule, or spell. Live provider and gameplay testing are still needed.
 
 Run `cargo test` from `chronicles/backend` with `DATABASE_URL` pointing to a
-SQLite database initialized with migrations 001, 005 and 006 (SQLx checks
+SQLite database initialized with migrations 001, 005, 006 and 007 (SQLx checks
 existing query macros at compile time). CI creates this database automatically.
 Run `npm ci && npm run build` from `chronicles/frontend`.
+
+### Opus-inspired storyteller framework (GPT v1)
+
+Compared against `opus_v1` at `ea2ebd4`: this branch adopts its code-built scene
+packet, durable chronicler and bounded consequences while retaining the
+provider-independent director, authoritative checks, transactional tool receipts,
+semantic recall and faction simulator.
+
+- The scene packet supplies inventory, companions, partial-name recall of
+  off-scene entities, evidence-linked historical observations, recent chapters
+  and current local consequences. Existing lexical/semantic event retrieval and
+  structured world context remain available.
+- Each completed turn atomically creates a chronicler job. A single persistent
+  worker extracts observations with exact narrative quotes and campaign-scoped
+  subject IDs, proposes at most three consequences and creates a chapter every
+  ten completed turns. Interrupted jobs recover on startup; failures retry with
+  backoff up to five attempts and remain inspectable in `chronicle_jobs`.
+  Background outputs are hypotheses/history, not authority over player state.
+- Consequences activate on game-clock steps, progress investigations and expire;
+  local prices and stock are adjusted when a new shop is seeded, and eligible
+  NPC dispositions change at activation. Existing shop inventories are not
+  repriced. Limits are enforced in code; witness/economic quote checks are
+  heuristic, not semantic proof. Consequences never directly change player
+  currency, HP or inventory. The background worker is eventually consistent:
+  delayed jobs take effect at the next clock tick. No new player-facing job UI.
+- Migration 007 is additive and version-tracked; saves on disk with campaigns
+  receive a consistent pre-upgrade SQLite backup before 007. It does not convert
+  Opus-only save databases. Keep a separate backup of your actual campaign.
+- `LLM_PROVIDER=fake` starts the backend without model credentials or network
+  inference. It produces deterministic fixture narration and empty chronicler
+  output for smoke tests; it is not a gameplay model.
+- Unlike the Opus whole-turn transaction, GPT retains per-action atomic commits
+  with durable resumable checkpoints. No database transaction spans a model
+  request or player dice animation. Explicitly abandoning an unfinished turn
+  does not undo earlier committed actions.
