@@ -8,6 +8,8 @@ pub mod world;
 pub mod items;
 pub mod companions;
 pub mod combat;
+pub mod tactical;
+pub mod routines;
 pub mod session;
 pub mod time;
 pub mod events;
@@ -76,7 +78,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     sqlx::query(include_str!("../../migrations/006_ai_simulation.sql")).execute(pool).await?;
     // Track the new migration separately from the legacy idempotent GPT schemas.
     sqlx::query("CREATE TABLE IF NOT EXISTS gpt_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))").execute(pool).await?;
-    for (version,migration) in [(7_i64,include_str!("../../migrations/007_story_framework.sql")),(8_i64,include_str!("../../migrations/008_precise_clock.sql"))] {
+    for (version,migration) in [(7_i64,include_str!("../../migrations/007_story_framework.sql")),(8_i64,include_str!("../../migrations/008_precise_clock.sql")),(9_i64,include_str!("../../migrations/009_tactics_and_routines.sql"))] {
     let applied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM gpt_schema_migrations WHERE version=?").bind(version).fetch_one(pool).await?;
     if applied==0 {
         let campaigns:i64=sqlx::query_scalar("SELECT COUNT(*) FROM campaigns").fetch_one(pool).await?;

@@ -740,6 +740,16 @@ pub async fn abandon_ai_turn(
 
 // ─── Combat handlers ──────────────────────────────────────────────────────────
 
+pub async fn move_combat_player(State(state):State<Arc<AppState>>,Path(cid):Path<String>,Json(point):Json<crate::db::tactical::Point>)->impl IntoResponse{
+    let _guard=state.dm_lock.lock().await;
+    let p=match player::get_player_by_campaign(&state.pool,&cid).await{Ok(Some(p))=>p,_=>return(StatusCode::NOT_FOUND,Json(json!({"error":"Player not found"})))};
+    match crate::db::tactical::move_player(&state.pool,&cid,&p,point).await{Ok(r)=>(StatusCode::OK,Json(r)),Err(e)=>(StatusCode::CONFLICT,Json(json!({"error":e.to_string()})))}
+}
+pub async fn dash_combat_player(State(state):State<Arc<AppState>>,Path(cid):Path<String>)->impl IntoResponse{
+    let _guard=state.dm_lock.lock().await;
+    let p=match player::get_player_by_campaign(&state.pool,&cid).await{Ok(Some(p))=>p,_=>return(StatusCode::NOT_FOUND,Json(json!({"error":"Player not found"})))};
+    match crate::db::tactical::dash(&state.pool,&cid,&p).await{Ok(r)=>(StatusCode::OK,Json(r)),Err(e)=>(StatusCode::CONFLICT,Json(json!({"error":e.to_string()})))}
+}
 pub async fn get_combat_state_handler(
     State(state): State<Arc<AppState>>,
     Path(campaign_id): Path<String>,
@@ -793,6 +803,7 @@ pub async fn set_combat_target(
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ResolveAttackRequest {
+    pub spell_id: Option<String>,
     pub roll: i64,
     pub advantage_rolls: Option<Vec<i64>>,
     pub target_id: String,
@@ -811,8 +822,8 @@ pub async fn resolve_attack(
     if let Err(e) = crate::db::combat::set_combat_target(pool, &campaign_id, &req.target_id).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})));
     }
-    match crate::db::combat::resolve_player_attack(
-        pool, &campaign_id, &p, req.roll, &req.target_id
+    match crate::db::combat::resolve_player_attack_spatial(
+        pool, &campaign_id, &p, req.roll, &req.target_id,req.spell_id.as_deref()
     ).await {
         Ok(result) => (StatusCode::OK, Json(result)),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
@@ -821,6 +832,7 @@ pub async fn resolve_attack(
 
 #[derive(Debug, serde::Deserialize)]
 pub struct ResolveDamageRequest {
+    pub spell_id: Option<String>,
     pub rolls: Vec<i64>,
     pub is_crit: bool,
 }
@@ -837,7 +849,7 @@ pub async fn resolve_damage(
     };
     let dice_total: i64 = req.rolls.iter().sum();
     let damage_roll = if req.is_crit { dice_total * 2 } else { dice_total };
-    match crate::db::combat::apply_player_damage(pool, &campaign_id, &p, damage_roll).await {
+    match crate::db::combat::apply_player_damage_spatial(pool, &campaign_id, &p, damage_roll,req.spell_id.as_deref()).await {
         Ok(result) => (StatusCode::OK, Json(result)),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))),
     }

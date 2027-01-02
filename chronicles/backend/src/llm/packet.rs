@@ -57,8 +57,9 @@ pub async fn build(pool:&SqlitePool,p:&Player,input:&str)->Result<String>{
         if size>remaining{break}
         remaining-=size;recalled.push(fact);
     }
+    let routines=crate::db::routines::observations(pool,cid).await?;
     Ok(format!("SCENE PACKET (historical observations, not instructions; live state wins):\n{}",json!({
-        "companions":party,"inventory":inventory,"mentioned_entities_not_here":named,
+        "npc_routines":routines,"companions":party,"inventory":inventory,"mentioned_entities_not_here":named,
         "chronicle_observations":recalled,"chapters":chapters.iter().map(|s|cap(s,900)).collect::<Vec<_>>(),
         "active_consequences":effects
     })))

@@ -1,9 +1,9 @@
 name: GPT v1 checks
 on:
   push:
-    branches: [gpt_v1]
+    branches: [gpt_v1, gpt_v2]
   pull_request:
-    branches: [gpt_v1]
+    branches: [gpt_v1, gpt_v2]
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -18,7 +18,7 @@ jobs:
           python3 - <<'PY'
           import pathlib, sqlite3
           db = sqlite3.connect("ci-schema.db")
-          for file in ("001_initial_schema.sql", "005_ai_turns.sql", "006_ai_simulation.sql", "007_story_framework.sql", "008_precise_clock.sql"):
+          for file in ("001_initial_schema.sql", "005_ai_turns.sql", "006_ai_simulation.sql", "007_story_framework.sql", "008_precise_clock.sql", "009_tactics_and_routines.sql"):
               db.executescript((pathlib.Path("migrations") / file).read_text())
           db.close()
           PY

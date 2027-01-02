@@ -883,6 +883,43 @@ function SpellPicker({ spells, slots, concentration, charLevel, onCast, onClose,
 
 // ─── Main Component ───────────────────────────────────────────────────────────
 
+// Spatial view is driven exclusively by server positions and reachable tiles.
+function TacticalBoard({tactical,playerId,canMove,selectedTarget,selecting,onMove,onTarget,onDash,canDash,busy}) {
+    const b=tactical.board
+    const playerToken=b.tokens.find(t=>t.actor_id===playerId)
+    const costs=new Map(tactical.reachable.map(p=>[`${p.x},${p.y}`,p.cost]))
+    const terrain=new Map(b.tiles.map(t=>[`${t.x},${t.y}`,t.kind]))
+    const targets=new Map(tactical.targets.map(t=>[t.id,t]))
+    return <section style={{padding:'.65rem',border:'1px solid #46413a',borderRadius:8,background:'#1a1b1d',width:'100%',boxSizing:'border-box'}}>
+        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8,flexWrap:'wrap',marginBottom:8}}>
+            <strong style={{color:'#e4d9bd'}}>Tactical battlefield</strong>
+            <span style={{fontSize:12,color:'#b9b0a2'}}>{playerToken?.movement_left ?? 0} ft movement · {tactical.weapon_range} ft weapon range</span>
+            <button className="btn-gold" disabled={!canDash||busy} onClick={onDash}>Dash</button>
+        </div>
+        <div style={{overflow:'auto',maxHeight:'min(46vh,440px)'}}>
+            <div style={{display:'grid',gridTemplateColumns:`repeat(${b.width},minmax(30px,1fr))`,minWidth:b.width*30,gap:1,background:'#323438',padding:1}}>
+            {Array.from({length:b.width*b.height},(_,i)=>{
+                const x=i%b.width,y=Math.floor(i/b.width),key=`${x},${y}`
+                const tile=terrain.get(key)||'floor'
+                const token=b.tokens.find(t=>x>=t.x&&x<t.x+t.size&&y>=t.y&&y<t.y+t.size)
+                const anchor=token&&x===token.x&&y===token.y
+                const cost=costs.get(key)
+                const enemy=token?.side==='enemy'
+                const selectable=enemy&&selecting&&(selecting!=='attack'||targets.get(token.actor_id)?.in_range)
+                const movable=!token&&canMove&&cost!==undefined&&cost>0
+                const color=token?(token.side==='player'?'#316f9b':token.side==='enemy'?'#853f40':'#417f60'):tile==='wall'?'#52545b':tile==='difficult'?'#5b4b35':tile==='cover'?'#66593e':movable?'#294b58':'#252a31'
+                return <button key={key} title={token?`${token.name}${enemy?` · ${targets.get(token.actor_id)?.distance ?? '?'} ft`:''}`: `${tile} (${x},${y})${movable?` · ${cost} ft`:''}`} aria-label={token?token.name:`${tile} tile ${x}, ${y}${movable?`, ${cost} feet`:''}`} disabled={busy||(!movable&&!selectable)} onClick={()=>token?onTarget(token.actor_id):onMove(x,y)}
+                    style={{aspectRatio:'1',minHeight:30,padding:0,display:'grid',placeItems:'center',background:color,color:'#f2e9d9',border:selectedTarget===token?.actor_id&&token?'2px solid #f3cb74':movable?'1px solid #4d8597':'1px solid #36383d',borderRadius:2,fontSize:11,fontWeight:'bold',cursor:movable||selectable?'pointer':'default',opacity:1}}>
+                  {anchor?(token.side==='player'?'P':token.name.slice(0,2).toUpperCase()):token?'·':tile==='wall'?'▩':tile==='cover'?'◩':tile==='difficult'?'·':''}
+                </button>
+            })}
+            </div>
+        </div>
+        <div style={{display:'flex',gap:12,flexWrap:'wrap',fontSize:11,color:'#bbb',marginTop:8}}><span style={{color:'#83c7f1'}}>■ Player</span><span style={{color:'#83c9a2'}}>■ Ally</span><span style={{color:'#e68d8e'}}>■ Enemy</span><span>▩ Wall</span><span>◩ Cover</span><span>· Difficult</span><span style={{color:'#75b6c8'}}>■ Reachable</span></div>
+        {canMove&&<p style={{fontSize:11,margin:'8px 0 0',color:'#aaa'}}>Select a highlighted empty square to move. Choose Attack before selecting a target.</p>}
+    </section>
+}
+
 export default function CombatModal({
     campaignId, player, abilities,
     initiativeBonus = 0, hasAdvantage = false,
@@ -890,6 +927,7 @@ export default function CombatModal({
 }) {
     const [phase, setPhase] = useState('initiative')
     const [combatState, setCombatState] = useState(null)
+    const [tacticalBusy,setTacticalBusy]=useState(false)
 
     const [diceValues, setDiceValues] = useState([])
     const [diceRolling, setDiceRolling] = useState([])
@@ -1079,8 +1117,24 @@ export default function CombatModal({
     }
 
     const selectTarget = (enemyId) => {
-        if (selectedAction !== 'attack' && selectedAction !== 'spell_target') return
+        if (!['attack','spell_target','spell_target_save'].includes(selectedAction)) return
+        if(selectedAction==='attack'&&combatState?.tactical&&!combatState.tactical.targets.find(t=>t.id===enemyId)?.in_range){
+            addLog('Target is outside weapon range or blocked. Move closer first.','miss')
+            return
+        }
         setSelectedTarget(enemyId)
+    }
+    const moveOnGrid=async(x,y)=>{
+        if(tacticalBusy||!canAct||selectedAction)return
+        setTacticalBusy(true)
+        try{const r=await api.moveCombatPlayer(campaignId,x,y);if(r.spent_feet>0)addLog(`${player.name} moves ${r.spent_feet} ft.`);await refreshCombat()}
+        catch(e){addLog(e.message,'miss')}finally{setTacticalBusy(false)}
+    }
+    const dashOnGrid=async()=>{
+        if(tacticalBusy||!canAct||actionUsed||selectedAction)return
+        setTacticalBusy(true)
+        try{await api.dashCombatPlayer(campaignId);setActionUsed(true);setAttacksRemaining(0);addLog(`${player.name} Dashes.`);await refreshCombat()}
+        catch(e){addLog(e.message,'miss')}finally{setTacticalBusy(false)}
     }
 
     const confirmAttack = async () => {
@@ -1118,7 +1172,7 @@ export default function CombatModal({
                         setTimeout(() => setShakingEnemy(null), 500)
                         finishAttack()
                     }
-                } catch (e) { console.error('Attack failed:', e); cancelAction() }
+                } catch (e) { addLog(e.message,'miss'); cancelAction() }
             }
         })
     }
@@ -1224,7 +1278,7 @@ export default function CombatModal({
                     for (const enemy of livingEnemies) {
                         try {
                             await api.setCombatTarget(campaignId, enemy.id)
-                            const result = await api.resolveDamage(campaignId, rolls, false)
+                            const result = await api.resolveDamage(campaignId, rolls, false, spell.spell_id)
                             addLog(`${spell.name} hits ${enemy.name} for ${result.damage_dealt} ${spell.damage_type} (${spell.save_type?.toUpperCase()} save for half)${result.enemy_dead ? ' — falls!' : ''}`, 'spell')
                             setShakingEnemy(enemy.id)
                             setTimeout(() => setShakingEnemy(null), 500)
@@ -1286,7 +1340,7 @@ export default function CombatModal({
                 setPlayerAttacking(true)
                 setTimeout(() => setPlayerAttacking(false), 400)
                 try {
-                    const result = await api.resolveAttack(campaignId, selectedTarget, roll)
+                    const result = await api.resolveAttack(campaignId, selectedTarget, roll, null, spell.spell_id)
                     if (result.hit) {
                         addLog(
                             `${player.name}'s ${spell.name} hits ${result.target_name}! `
@@ -1311,7 +1365,7 @@ export default function CombatModal({
                             isAdvantage: false,
                             isSpell: true,
                             onConfirm: async (dmgRolls) => {
-                                const result2 = await api.resolveDamage(campaignId, dmgRolls, result.is_crit)
+                                const result2 = await api.resolveDamage(campaignId, dmgRolls, result.is_crit, spell.spell_id)
                                 setShakingEnemy(selectedTarget)
                                 setTimeout(() => setShakingEnemy(null), 500)
                                 addLog(
@@ -1340,7 +1394,7 @@ export default function CombatModal({
                                     if (secDice === 0) {
                                         if (secMod > 0) {
                                             await api.setCombatTarget(campaignId, secondaryTarget.id)
-                                            const secResult = await api.resolveDamage(campaignId, [secMod], false)
+                                            const secResult = await api.resolveDamage(campaignId, [secMod], false, spell.spell_id)
                                             addLog(
                                                 `Green fire leaps to ${secondaryTarget.name} `
                                                 + `for ${secResult.damage_dealt} fire damage`
@@ -1363,7 +1417,7 @@ export default function CombatModal({
                                             onConfirm: async (secRolls) => {
                                                 const secTotal = secRolls.reduce((a, b) => a + b, 0) + secMod
                                                 await api.setCombatTarget(campaignId, secondaryTarget.id)
-                                                const secResult = await api.resolveDamage(campaignId, [secTotal], false)
+                                                const secResult = await api.resolveDamage(campaignId, [secTotal], false, spell.spell_id)
                                                 setShakingEnemy(secondaryTarget.id)
                                                 setTimeout(() => setShakingEnemy(null), 500)
                                                 addLog(
@@ -1408,7 +1462,7 @@ export default function CombatModal({
             onConfirm: async (rolls) => {
                 try {
                     await api.setCombatTarget(campaignId, selectedTarget)
-                    const result = await api.resolveDamage(campaignId, rolls, false)
+                    const result = await api.resolveDamage(campaignId, rolls, false, spell.spell_id)
                     setShakingEnemy(selectedTarget)
                     setTimeout(() => setShakingEnemy(null), 500)
                     addLog(`${spell.name}: ${result.damage_dealt} ${spell.damage_type} damage — target makes ${spell.save_type?.toUpperCase()} save (half on success)`, 'spell')
@@ -1936,6 +1990,7 @@ export default function CombatModal({
                     {/* Battlefield */}
                     {phase !== 'initiative' && phase !== 'death_saves' && (
                         <div className="battlefield">
+                            {combatState?.tactical && <TacticalBoard tactical={combatState.tactical} playerId={player.id} canMove={canAct&&!selectedAction} selectedTarget={selectedTarget} selecting={selectedAction} onMove={moveOnGrid} onTarget={selectTarget} onDash={dashOnGrid} canDash={canAct&&!actionUsed&&!selectedAction} busy={tacticalBusy}/>}
 
                             {/* Enemy Row */}
                             <div className="enemy-row">

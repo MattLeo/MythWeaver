@@ -153,6 +153,16 @@ pub async fn execute_tool(
         }
 
         // ── World Mutation ────────────────────────────────────────────────────
+        "set_npc_schedule" => {
+            let npc=args["npc_id"].as_str().unwrap_or("");
+            let slots:Vec<crate::db::routines::SlotInput>=serde_json::from_value(args["slots"].clone())?;
+            crate::db::routines::replace_on(pool,campaign_id,npc,&slots).await?;
+            Ok(json!({"npc_id":npc,"schedule_entries":slots.len()}))
+        }
+        "query_npc_schedule" => {
+            let npc=args["npc_id"].as_str().unwrap_or("");
+            Ok(json!(crate::db::routines::list_on(pool,campaign_id,npc).await?))
+        }
         "update_npc" => {
             let npc_id = args["npc_id"].as_str().unwrap_or("");
             world::update_npc_on(pool, npc_id,
@@ -608,7 +618,7 @@ pub async fn execute_tool(
                 return Ok(json!({"error": "No enemies provided to start_combat"}));
             }
 
-            crate::db::combat::start_combat_on(pool, campaign_id, &p, raw_enemies, raw_allies).await
+            crate::db::combat::start_combat_with_map_on(pool, campaign_id, &p, raw_enemies, raw_allies,args.get("battlefield"),args["combat_mode"].as_str()!=Some("abstract")).await
         }
 
         // ── Fighter ───────────────────────────────────────────────────────────

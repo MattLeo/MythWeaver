@@ -198,6 +198,8 @@ fn world_write_tools() -> Vec<Value> {
 
 fn world_mutation_tools() -> Vec<Value> {
     vec![
+        tool("set_npc_schedule","Replace an existing NPC daily routine with nonoverlapping clock intervals. Empty slots clears the routine. Use activity shop for merchant operating hours. Times are minute of day; midnight spanning allowed.",json!({"type":"object","properties":{"npc_id":{"type":"string"},"slots":{"type":"array","items":{"type":"object","properties":{"location_id":{"type":"string"},"start_minute":{"type":"integer"},"end_minute":{"type":"integer"},"activity":{"type":"string"}},"required":["location_id","start_minute","end_minute","activity"]}}},"required":["npc_id","slots"]})),
+        tool("query_npc_schedule","Read a known NPC daily routine.",json!({"type":"object","properties":{"npc_id":{"type":"string"}},"required":["npc_id"]})),
         tool("update_npc",
             "Update an NPC's disposition, location, alive status, or notes.",
             json!({
@@ -609,6 +611,8 @@ fn start_combat_tool() -> Value {
         json!({
             "type": "object",
             "properties": {
+                "combat_mode":{"type":"string","enum":["tactical","abstract"],"description":"Tactical is default; abstract only when player requests quick combat."},
+                "battlefield":{"type":"object","properties":{"width":{"type":"integer"},"height":{"type":"integer"},"tiles":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"kind":{"type":"string","enum":["wall","difficult","cover"]}},"required":["x","y","kind"]}}},"required":["width","height"]},
                 "enemies": {
                     "type": "array",
                     "items": {
@@ -621,6 +625,7 @@ fn start_combat_tool() -> Value {
                                 "enum": ["humanoid_basic", "humanoid_ranged", "humanoid_magic", "beast"] ,
                                 "desciription":  "Determines combat behavior. humanoid_basic/beast = melee only. humanoid_ranged = ranged attacks. humanoid_magic = casts spells from spell_list."
                             },
+                            "speed_feet":{"type":"integer"},"reach_feet":{"type":"integer"},"size":{"type":"integer","description":"Footprint side length in tiles: 1 or 2"},
                             "enemy_hp": { "type": "integer" },
                             "enemy_ac": { "type": "integer" },
                             "enemy_damage_die": { "type": "string", "enum": ["d4","d6","d8","d10","d12"] },

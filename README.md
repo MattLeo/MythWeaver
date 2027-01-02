@@ -220,3 +220,44 @@ lasts 90 complete days (a 360-day cycle).
   simulation. Pending temporary check effects still use campaign-day expiry.
 - NPC daily routines, shop opening hours, weather and encounter interruptions
   are future features enabled by the clock, not implemented by this migration.
+
+### GPT v2: spatial combat and NPC routines (migration 009)
+
+New encounters default to tactical combat, with optional DM tool combat_mode
+abstract for explicit quick combat. Older saves with encounters lacking a map
+retain abstract combat. Tactical encounter rows contain a validated, persisted
+6–30 by 6–30 grid (default 12×10), optional wall, difficult and cover tiles,
+and tokens with footprints of one or two tiles. An automatic deployment places
+the player/allies on the left and enemies on the right. Grid tiles are five feet;
+diagonals cost five feet but cannot cut occupied corners. The server computes
+legal paths, movement budget and basic range/line of sight. Difficult tiles cost
+double; ranged player attacks into cover receive +2 AC and extended weapon range
+uses a second die. Dash uses an otherwise unused action. Player base speed is 30
+feet; enemy speed, reach/range and size are validated model proposals. Ranged
+enemy attacks default to 60 feet. Auto actors move toward legal attack positions
+and skip attacks they cannot reach. Current threat/target priority, HP, original
+attack formulas, initiative and six-second round timing remain in use.
+The existing modal shows the map, valid movement cells, remaining feet, enemy
+distance, and target selection, retaining its dice and ability UI.
+
+NPC routines are defined by the model using set_npc_schedule (known location IDs,
+up to 12 non-overlapping daily intervals, minute-of-day, activity; overnight
+intervals supported). An empty array removes a routine. On clock advancement
+and scene initialization the scheduler resolves current slot and moves living
+NPCs into the corresponding location, updating the scene packet. A new
+occurrence is processed once, gaps retain last location, explicit overrides last
+until the next interval, and combat defers routine updates. NPCs without a
+schedule keep their old behavior. Explicit merchant activity shop gates shop
+opening at that location during the defined interval. A clock jump reconciles the
+final active interval rather than replaying every missed routine or simulating
+travel between slots.
+
+The tactical overlay is a first implementation, not full tabletop rules parity:
+opportunity attacks/disengage, complete spell-area geometry/saving throws,
+elevation, class-specific movement, advanced enemy behavior and all special
+ability/damage authorization paths remain to be finished. Legacy spell/ability
+resolution is retained; spell targets have basic range/LOS checks where routed
+through attack or damage, not complete spell adjudication. Combat APIs still
+use the existing client dice flow and some separate mutations. No model call
+is needed to move an actor on the grid. Migration 009 is additive and versioned;
+existing saves receive the usual consistent SQLite backup.

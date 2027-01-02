@@ -117,6 +117,11 @@ pub async fn start_combat_on(
     enemies_data: Vec<Value>,
     allies_data: Vec<Value>,
 ) -> Result<Value> {
+    start_combat_with_map_on(pool,campaign_id,player,enemies_data,allies_data,None,true).await
+}
+pub async fn start_combat_with_map_on(
+    pool:&mut sqlx::SqliteConnection,campaign_id:&str,player:&Player,enemies_data:Vec<Value>,allies_data:Vec<Value>,layout:Option<&Value>,tactical:bool,
+)->Result<Value>{
     let encounter_id = Uuid::new_v4().to_string();
 
     let action_surge_available = player.class == "Fighter" && player.level >= 2;
@@ -247,7 +252,9 @@ pub async fn start_combat_on(
     .bind(&encounter_id)
     .execute(&mut *pool).await?;
 
+    if tactical{super::tactical::create_on(pool,campaign_id,&encounter_id,player,&participants,&enemies_data,&allies_data,layout).await?;}
     Ok(json!({
+        "combat_mode":if tactical{"tactical"}else{"abstract"},
         "encounter_id": encounter_id,
         "needs_player_initiative": true,
         "initiative_bonus": initiative_bonus,
@@ -382,7 +389,10 @@ pub async fn get_combat_state(
     let current_actor = turn_order.get(enc.turn_index as usize).cloned();
     let companions = get_active_companions(pool, campaign_id).await.unwrap_or_default();
 
+    let p=super::player::get_player_by_campaign(pool,campaign_id).await?.ok_or_else(||anyhow::anyhow!("No player"))?;
+    let tactical=super::tactical::state(pool,&enc.id,&p).await?;
     Ok(Some(json!({
+        "tactical":tactical,
         "encounter": enc,
         "enemies": enemies,
         "companions": companions,
@@ -427,6 +437,7 @@ pub async fn reset_action_economy(
     .bind(encounter_id)
     .execute(pool).await?;
 
+    super::tactical::reset(pool,encounter_id,&player.id).await?;
     if player.class == "Fighter" && player.level >= 2 {
         let surge_uses: i64 = sqlx::query_scalar(
             "SELECT current_uses FROM abilities WHERE owner_id = ? AND name = 'Action Surge'"
@@ -521,14 +532,23 @@ pub async fn resolve_player_attack(
     attack_roll: i64,
     target_id: &str,
 ) -> Result<Value> {
+    resolve_player_attack_spatial(pool,campaign_id,player,attack_roll,target_id,None).await
+}
+pub async fn resolve_player_attack_spatial(pool:&SqlitePool,campaign_id:&str,player:&Player,attack_roll:i64,target_id:&str,spell_id:Option<&str>)->Result<Value>{
     let enc = get_active_encounter(pool, campaign_id).await?
         .ok_or_else(|| anyhow::anyhow!("No active encounter"))?;
 
     let enemy = get_enemy(pool, target_id).await?
         .ok_or_else(|| anyhow::anyhow!("Enemy not found"))?;
 
-    if !enemy.is_alive {
-        return Ok(json!({"error": "Target is already dead"}));
+    anyhow::ensure!(enemy.encounter_id==enc.id&&enemy.participant_type=="enemy"&&enemy.is_alive,"Invalid or defeated target");
+    let mut cover=0;let mut attack_roll=attack_roll;
+    if super::tactical::load(pool,&enc.id).await?.is_some(){
+        super::tactical::current_actor(&enc,&player.id)?;
+        anyhow::ensure!(player.current_hp>0&&enc.attacks_made_this_action<99,"No attack action available");
+        let (range,normal)=super::tactical::player_range(pool,player,spell_id).await?;
+        let(d,c)=super::tactical::validate_target(pool,&enc.id,&player.id,target_id,range).await?;cover=c;
+        if d>normal{attack_roll=attack_roll.min(roll(20));}
     }
 
     let weapon = sqlx::query_as::<_, (String, String, String, Option<String>)>(
@@ -553,7 +573,7 @@ pub async fn resolve_player_attack(
     let total_attack = attack_roll + attack_mod;
     let is_crit = attack_roll == 20;
     let is_miss = attack_roll == 1;
-    let hits = is_crit || (!is_miss && total_attack >= enemy.armor_class);
+    let hits = is_crit || (!is_miss && total_attack >= enemy.armor_class+cover);
 
     let mastery = if !weapon_type.as_deref().unwrap_or("").is_empty() {
         sqlx::query_scalar::<_, String>(
@@ -598,7 +618,7 @@ pub async fn resolve_player_attack(
         "attack_roll": attack_roll,
         "attack_bonus": attack_mod,
         "total_attack": total_attack,
-        "enemy_ac": enemy.armor_class,
+        "enemy_ac": enemy.armor_class+cover, "cover_bonus":cover,
         "weapon_name": weapon_name,
         "damage_die": damage_die,
         "needs_damage_roll": hits,
@@ -634,6 +654,9 @@ pub async fn apply_player_damage(
     player: &Player,
     damage_roll: i64,
 ) -> Result<Value> {
+    apply_player_damage_spatial(pool,campaign_id,player,damage_roll,None).await
+}
+pub async fn apply_player_damage_spatial(pool:&SqlitePool,campaign_id:&str,player:&Player,damage_roll:i64,spell_id:Option<&str>)->Result<Value>{
     let enc = get_active_encounter(pool, campaign_id).await?
         .ok_or_else(|| anyhow::anyhow!("No active encounter"))?;
 
@@ -648,6 +671,8 @@ pub async fn apply_player_damage(
     let enemy = get_enemy(pool, &target_id).await?
         .ok_or_else(|| anyhow::anyhow!("Enemy not found"))?;
 
+    anyhow::ensure!(enemy.encounter_id==enc.id&&enemy.participant_type=="enemy"&&enemy.is_alive,"Invalid target");
+    if super::tactical::load(pool,&enc.id).await?.is_some(){super::tactical::current_actor(&enc,&player.id)?;let(range,_)=super::tactical::player_range(pool,player,spell_id).await?;super::tactical::validate_target(pool,&enc.id,&player.id,&target_id,range).await?;}
     let str_mod = Player::modifier(player.str);
     let dex_mod = Player::modifier(player.dex);
     let dmg_mod = str_mod.max(dex_mod);
@@ -710,6 +735,9 @@ pub async fn set_combat_target(
     campaign_id: &str,
     target_id: &str,
 ) -> Result<()> {
+    let enc=get_active_encounter(pool,campaign_id).await?.ok_or_else(||anyhow::anyhow!("No active encounter"))?;
+    let enemy=get_enemy(pool,target_id).await?.ok_or_else(||anyhow::anyhow!("Target not found"))?;
+    anyhow::ensure!(enemy.encounter_id==enc.id&&enemy.participant_type=="enemy"&&enemy.is_alive,"Target not in this encounter");
     sqlx::query(
         "UPDATE combat_encounters SET
             current_target_id = ?,
@@ -819,6 +847,8 @@ async fn add_threat(pool: &SqlitePool, enemy_id: &str, target_id: &str, amount: 
     Ok(())
 }
 
+fn movement_result(name:&str,side:&str,spent:i64)->AutoTurnResult{AutoTurnResult{actor_name:name.into(),actor_type:side.into(),action:"move".into(),target:None,roll:None,hit:None,damage:None,damage_type:None,text:format!("{} moves {} ft but cannot reach a valid attack position.",name,spent),combat_ended:false,player_downed:false}}
+
 async fn resolve_enemy_turn(
     pool: &SqlitePool,
     campaign_id: &str,
@@ -853,6 +883,10 @@ async fn resolve_enemy_turn(
         if !spells.is_empty() {
             let spell_idx = (roll(spells.len() as i64) as usize - 1).min(spells.len() - 1);
             let spell = &spells[spell_idx];
+            let enc=get_active_encounter(pool,campaign_id).await?.ok_or_else(||anyhow::anyhow!("No active encounter"))?;
+            let range=match spell.as_str(){"burning_hands"=>15,"thunderwave"=>15,"poison_spray"=>30,"ray_of_frost"=>60,"magic_missile"|"fire_bolt"|"chill_touch"=>120,_=>5};
+            let (reachable,spent)=super::tactical::approach(pool,&enc.id,&enemy.id,&player.id,Some(range)).await?;
+            if !reachable{return Ok(movement_result(&enemy.name,"enemy",spent));}
 
             let auto_hit = matches!(spell.as_str(), "magic_missile" | "burning_hands" | "thunderwave" | "poison_spray");
             let attack_roll = roll(20);
@@ -932,6 +966,9 @@ async fn resolve_enemy_turn(
         }
     }
 
+    let target_id=target_ally.map(|a|a.id.as_str()).unwrap_or(&player.id);
+    let (reachable,spent)=super::tactical::approach(pool,&enc.id,&enemy.id,target_id,None).await?;
+    if !reachable{return Ok(movement_result(&enemy.name,"enemy",spent));}
     let attack_roll = roll(20);
     let is_crit = attack_roll == 20;
     let is_fumble = attack_roll == 1;
@@ -1116,6 +1153,8 @@ async fn resolve_companion_turn(
 
             let target_idx = (roll(living.len() as i64) as usize - 1).min(living.len() - 1);
             let target = living[target_idx];
+            let(reachable,spent)=super::tactical::approach(pool,&enc.id,&ally.id,&target.id,None).await?;
+            if !reachable{return Ok(movement_result(&ally.name,"ally",spent));}
             let attack_roll = roll(20);
             let total = attack_roll + ally.attack_bonus;
             let hits = attack_roll == 20 || (attack_roll != 1 && total >= target.armor_class);
@@ -1213,6 +1252,8 @@ async fn resolve_companion_turn(
 
     let target_idx = (roll(living.len() as i64) as usize - 1).min(living.len() - 1);
     let target = living[target_idx];
+    let(reachable,spent)=super::tactical::approach(pool,&enc.id,&companion.id,&target.id,None).await?;
+    if !reachable{return Ok(movement_result(&companion.name,"companion",spent));}
     let attack_roll = roll(20);
     let total = attack_roll + companion.attack_bonus;
     let hits = attack_roll == 20 || (attack_roll != 1 && total >= target.armor_class);

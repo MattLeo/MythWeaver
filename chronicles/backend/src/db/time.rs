@@ -126,6 +126,7 @@ pub async fn tick_on(conn:&mut sqlx::SqliteConnection,cid:&str,source:&str)->Res
     let mut events=crate::llm::simulation::tick(conn,cid,source).await?;
     crate::llm::consequences::tick(conn,cid,source).await?;
     let Some(t)=get_campaign_time_on(conn,cid).await? else{return Ok(events)};
+    events.extend(super::routines::tick_on(conn,cid,source,t.elapsed_seconds).await?);
     let expired:Vec<(String,String)>=sqlx::query_as("UPDATE narrative_threads SET status='failed' WHERE campaign_id=? AND status='open' AND deadline_seconds IS NOT NULL AND deadline_seconds<=? RETURNING id,title")
         .bind(cid).bind(t.elapsed_seconds).fetch_all(&mut *conn).await?;
     for (id,title) in expired {

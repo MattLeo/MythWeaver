@@ -250,7 +250,7 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
                 ){return Err(anyhow!("Elapsed time already accounted for; do not duplicate travel, rest or an explicit time charge"));}
                 let mut v=execute(&mut *tx,cid,&call).await?;
                 if v.get("error").is_some(){return Err(anyhow!("{}",v["error"]));}
-                if matches!(call.name.as_str(),"advance_time"|"rest"|"move_player"){
+                if matches!(call.name.as_str(),"advance_time"|"rest"|"move_player"|"set_npc_schedule"){
                     let developments=time::tick_on(&mut *tx,cid,&id).await?;
                     if !developments.is_empty(){v["world_developments"]=json!(developments);}
                 }
@@ -354,7 +354,7 @@ mod integration_tests{
     use super::*;
     async fn db()->SqlitePool{
         let pool=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        for sql in [include_str!("../../migrations/001_initial_schema.sql"),include_str!("../../migrations/005_ai_turns.sql"),include_str!("../../migrations/006_ai_simulation.sql"),include_str!("../../migrations/007_story_framework.sql"),include_str!("../../migrations/008_precise_clock.sql")]{
+        for sql in [include_str!("../../migrations/001_initial_schema.sql"),include_str!("../../migrations/005_ai_turns.sql"),include_str!("../../migrations/006_ai_simulation.sql"),include_str!("../../migrations/007_story_framework.sql"),include_str!("../../migrations/008_precise_clock.sql"),include_str!("../../migrations/009_tactics_and_routines.sql")]{
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO campaigns(id,name) VALUES('c','Campaign'); INSERT INTO campaign_time(id,campaign_id,current_day) VALUES('t','c',1); INSERT INTO players(id,campaign_id,name,race,class,background,cha,level) VALUES('p','c','Hero','Human','Bard','Sage',14,2);").execute(&pool).await.unwrap();
@@ -475,6 +475,46 @@ mod integration_tests{
         assert_eq!(dates,(158400,244800));
         let job:i64=sqlx::query_scalar("SELECT game_seconds FROM chronicle_jobs").fetch_one(&pool).await.unwrap();
         assert_eq!(job,158400);
+    }
+    #[tokio::test]
+    async fn tactical_encounter_persists_positions_and_enforces_movement(){
+        let pool=db().await;
+        let p=player::get_player_by_campaign(&pool,"c").await.unwrap().unwrap();
+        let result=combat::start_combat(&pool,"c",&p,vec![json!({"enemy_name":"Guard","enemy_hp":10,"enemy_ac":10})],vec![]).await.unwrap();
+        let enc=result["encounter_id"].as_str().unwrap();
+        let b=crate::db::tactical::load(&pool,enc).await.unwrap().unwrap();
+        let me=b.tokens.iter().find(|t|t.actor_id==p.id).unwrap();
+        let target=b.tokens.iter().find(|t|t.side=="enemy").unwrap();
+        assert_eq!(me.movement_left,30);
+        assert!(crate::db::tactical::validate_target(&pool,enc,&p.id,&target.actor_id,5).await.is_err());
+        sqlx::query("UPDATE combat_enemies SET initiative_score=1 WHERE encounter_id=?").bind(enc).execute(&pool).await.unwrap();
+        combat::submit_player_initiative(&pool,"c",&p,20,None).await.unwrap();
+        let move_result=crate::db::tactical::move_player(&pool,"c",&p,crate::db::tactical::Point{x:me.x+2,y:me.y}).await.unwrap();
+        assert_eq!(move_result["spent_feet"],10);
+        assert_eq!(move_result["movement_left"],20);
+        assert!(crate::db::tactical::move_player(&pool,"c",&p,crate::db::tactical::Point{x:target.x,y:target.y}).await.is_err());
+        assert!(combat::resolve_player_attack(&pool,"c",&p,20,&target.actor_id).await.is_err());
+        let after=crate::db::tactical::load(&pool,enc).await.unwrap().unwrap();
+        assert_eq!(after.tokens.iter().find(|t|t.actor_id==p.id).unwrap().x,me.x+2);
+        let (reachable,_)=crate::db::tactical::approach(&pool,enc,&target.actor_id,&p.id,None).await.unwrap();
+        assert!(reachable);
+        assert!(crate::db::tactical::validate_target(&pool,enc,&p.id,&target.actor_id,5).await.is_ok());
+    }
+    #[tokio::test]
+    async fn npc_routine_moves_once_and_closes_merchant(){
+        let pool=db().await;
+        sqlx::query("INSERT INTO locations(id,campaign_id,name,description) VALUES('home','c','Home','Home'),('shop','c','Shop','Shop'); UPDATE players SET current_location_id='shop' WHERE id='p'; INSERT INTO npcs(id,campaign_id,name,description,current_location_id) VALUES('m','c','Merchant','Merchant','home');").execute(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        let slots=vec![crate::db::routines::SlotInput{location_id:"shop".into(),start_minute:480,end_minute:1020,activity:"shop".into()},crate::db::routines::SlotInput{location_id:"home".into(),start_minute:1320,end_minute:360,activity:"sleep".into()}];
+        crate::db::routines::replace_on(&mut *tx,"c","m",&slots).await.unwrap();
+        assert_eq!(time::tick_on(&mut *tx,"c","start").await.unwrap().len(),1);
+        assert!(time::tick_on(&mut *tx,"c","retry").await.unwrap().is_empty());
+        crate::db::routines::require_shop_open(&mut *tx,"c","m").await.unwrap();
+        time::advance_and_tick_on(&mut *tx,"c","night",16*3600,"waiting").await.unwrap();
+        let loc:String=sqlx::query_scalar("SELECT current_location_id FROM npcs WHERE id='m'").fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(loc,"home");
+        assert!(crate::db::routines::require_shop_open(&mut *tx,"c","m").await.is_err());
+        tx.commit().await.unwrap();
     }
     #[tokio::test]
     async fn persisted_effect_consumed_only_on_commit(){

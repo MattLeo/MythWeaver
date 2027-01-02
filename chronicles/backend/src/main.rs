@@ -69,6 +69,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/campaigns/:id/combat", get(api::get_combat_state_handler))
         .route("/api/campaigns/:id/combat/initiative", post(api::submit_initiative))
         .route("/api/campaigns/:id/combat/target", post(api::set_combat_target))
+        .route("/api/campaigns/:id/combat/move", post(api::move_combat_player))
+        .route("/api/campaigns/:id/combat/dash", post(api::dash_combat_player))
         .route("/api/campaigns/:id/combat/attack", post(api::resolve_attack))
         .route("/api/campaigns/:id/combat/damage", post(api::resolve_damage))
         .route("/api/campaigns/:id/combat/ability", post(api::use_combat_ability))

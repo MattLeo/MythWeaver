@@ -138,11 +138,11 @@ export async function setCombatTarget(campaignId, targetId) {
   return res.json()
 }
 
-export async function resolveAttack(campaignId, targetId, roll, advantageRolls = null) {
+export async function resolveAttack(campaignId, targetId, roll, advantageRolls = null, spellId = null) {
   const res = await fetch(`${BASE}/campaigns/${campaignId}/combat/attack`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target_id: targetId, roll, advantage_rolls: advantageRolls })
+    body: JSON.stringify({ target_id: targetId, roll, advantage_rolls: advantageRolls, spell_id: spellId })
   })
   if (!res.ok) {
     const body = await res.text()
@@ -151,11 +151,11 @@ export async function resolveAttack(campaignId, targetId, roll, advantageRolls =
   return res.json()
 }
 
-export async function resolveDamage(campaignId, rolls, isCrit = false) {
+export async function resolveDamage(campaignId, rolls, isCrit = false, spellId = null) {
   const res = await fetch(`${BASE}/campaigns/${campaignId}/combat/damage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ rolls, is_crit: isCrit })
+    body: JSON.stringify({ rolls, is_crit: isCrit, spell_id: spellId })
   })
   if (!res.ok) {
     const body = await res.text()
@@ -540,4 +540,17 @@ export async function abandonAiTurn(campaignId, turnId) {
   const res = await fetch(`${BASE}/campaigns/${campaignId}/ai-turns/${turnId}/abandon`, { method: 'POST' })
   if (!res.ok) throw new Error(await res.text())
   return res.json()
+}
+
+export async function moveCombatPlayer(campaignId, x, y) {
+  const res = await fetch(`${BASE}/campaigns/${campaignId}/combat/move`, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({x,y})})
+  const result=await res.json()
+  if(!res.ok) throw new Error(result.error || 'Movement rejected')
+  return result
+}
+export async function dashCombatPlayer(campaignId) {
+  const res=await fetch(`${BASE}/campaigns/${campaignId}/combat/dash`,{method:'POST'})
+  const result=await res.json()
+  if(!res.ok) throw new Error(result.error || 'Dash rejected')
+  return result
 }

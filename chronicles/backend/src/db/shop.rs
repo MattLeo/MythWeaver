@@ -84,6 +84,7 @@ pub async fn open_shop_on(
     merchant_npc_id: Option<&str>,
     items: Vec<Value>,
 ) -> Result<Value> {
+    if let Some(merchant)=merchant_npc_id{super::routines::require_shop_open(pool,campaign_id,merchant).await?;}
     // Close any existing open shop first
     sqlx::query(
         "UPDATE shop_sessions SET status = 'closed', updated_at = datetime('now')
