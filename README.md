@@ -234,8 +234,8 @@ legal paths, movement budget and basic range/line of sight. Difficult tiles cost
 double; ranged player attacks into cover receive +2 AC and extended weapon range
 uses a second die. Dash uses an otherwise unused action. Player base speed is 30
 feet; enemy speed, reach/range and size are validated model proposals. Ranged
-enemy attacks default to 60 feet. Auto actors move toward legal attack positions
-and skip attacks they cannot reach. Current threat/target priority, HP, original
+enemy attacks default to 60 feet. Auto actors search a complete weighted route around obstacles toward legal attack
+positions, stop at their turn's movement limit, and skip attacks they cannot reach. Current threat/target priority, HP, original
 attack formulas, initiative and six-second round timing remain in use.
 The existing modal shows the map, valid movement cells, remaining feet, enemy
 distance, and target selection, retaining its dice and ability UI.

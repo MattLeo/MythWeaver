@@ -132,16 +132,23 @@ pub async fn validate_target(pool:&SqlitePool,enc:&str,actor:&str,target:&str,ra
  let d=distance(a.point(),a.size,t.point(),t.size);
  let cover=if range>10&&footprint(t.point(),t.size).any(|p|b.kind(p)=="cover"){2}else{0};Ok((d,cover))
 }
-/// Auto combatants walk toward a legal attack tile or use their movement to
-/// approach the nearest reachable tile. They do not attack through walls.
+/// Choose a complete shortest route to an available attack tile, then
+/// stop at the furthest step affordable this turn. Searching only one turn
+/// ahead can strand actors at walls when the necessary detour leads away
+/// from their target. If no attack tile is connected, approach as far as
+/// possible toward the nearest connected tile instead.
+fn plan_approach(b:&Board,a:&Token,t:&Token,r:i64)->Result<(Point,i64,bool)>{
+ let (cost,prev)=paths(b,a,b.width*b.height*10);
+ let mut candidates:Vec<(Point,i64)>=cost.iter().map(|(p,c)|(*p,*c)).collect();
+ candidates.sort_by_key(|(p,c)|{let valid=can_reach(b,*p,a.size,t,r);let d=distance(*p,a.size,t.point(),t.size);(!valid,if valid{*c}else{d},*c,*p)});
+ let (goal,_)=candidates.first().copied().context("No legal movement")?;
+ let p=route(&prev,a.point(),goal).into_iter().take_while(|p|cost[p]<=a.speed_feet).last().unwrap_or(a.point());
+ Ok((p,cost[&p],can_reach(b,p,a.size,t,r)))
+}
 pub async fn approach(pool:&SqlitePool,enc:&str,actor:&str,target:&str,override_range:Option<i64>)->Result<(bool,i64)>{
  let mut tx=pool.begin().await?;let Some(b)=load_on(&mut *tx,enc).await?else{return Ok((true,0))};
  let a=b.token(actor)?;let t=b.token(target)?;let r=override_range.unwrap_or(a.reach_feet);
- let (cost,_)=paths(&b,a,a.speed_feet);
- let mut candidates:Vec<(Point,i64)>=cost.into_iter().collect();
- candidates.sort_by_key(|(p,c)|{let valid=can_reach(&b,*p,a.size,t,r);let d=distance(*p,a.size,t.point(),t.size);(!valid,if valid{*c}else{d},*c,*p)});
- let (p,spent)=candidates.first().copied().context("No legal movement")?;
- let valid=can_reach(&b,p,a.size,t,r);
+ let (p,spent,valid)=plan_approach(&b,a,t,r)?;
  sqlx::query("UPDATE battle_tokens SET x=?,y=?,movement_left=? WHERE encounter_id=? AND actor_id=?").bind(p.x).bind(p.y).bind(a.speed_feet-spent).bind(enc).bind(actor).execute(&mut *tx).await?;
  tx.commit().await?;Ok((valid,spent))
 }
@@ -158,4 +165,5 @@ pub async fn state(pool:&SqlitePool,enc:&str,player:&crate::models::Player)->Res
  fn tok(id:&str,x:i64,y:i64)->Token{Token{actor_id:id.into(),name:id.into(),side:"player".into(),x,y,speed_feet:30,movement_left:30,reach_feet:5,size:1}}
  #[test]fn path_blocks_corners_and_counts_terrain(){let a=tok("a",0,0);let b=Board{width:6,height:6,tiles:vec![Tile{x:1,y:0,kind:"wall".into()},Tile{x:0,y:1,kind:"difficult".into()}],tokens:vec![a.clone(),tok("other",1,2)]};let(c,_)=paths(&b,&a,15);assert_eq!(c.get(&Point{x:0,y:1}),Some(&10));assert_eq!(c.get(&Point{x:1,y:1}),Some(&15));assert!(!c.contains_key(&Point{x:1,y:2}));assert!(!c.contains_key(&Point{x:1,y:0}));}
  #[test]fn range_and_walls(){let a=tok("a",0,0);let t=tok("target",2,0);let mut b=Board{width:6,height:6,tiles:vec![Tile{x:1,y:0,kind:"wall".into()}],tokens:vec![a.clone(),t.clone()]};assert!(!can_reach(&b,a.point(),1,&t,30));b.tiles.clear();assert!(!can_reach(&b,a.point(),1,&t,5));assert!(can_reach(&b,a.point(),1,&t,10));}
+ #[test]fn auto_actor_plans_detour_beyond_one_turn(){let mut a=tok("a",2,1);a.speed_feet=10;let t=tok("target",4,1);let mut b=Board{width:8,height:8,tiles:(0..6).map(|y|Tile{x:3,y,kind:"wall".into()}).collect(),tokens:vec![a.clone(),t.clone()]};let (p,spent,valid)=plan_approach(&b,&a,&t,5).unwrap();assert!(p.y>1);assert_eq!(spent,10);assert!(!valid);for _ in 0..12{let (p,_,valid)=plan_approach(&b,&a,&t,5).unwrap();a.x=p.x;a.y=p.y;b.tokens[0]=a.clone();if valid{return}}panic!("Actor failed to navigate wall");}
 }
