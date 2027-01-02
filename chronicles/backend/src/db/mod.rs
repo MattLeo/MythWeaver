@@ -22,7 +22,7 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
         .busy_timeout(std::time::Duration::from_secs(10));
-    if let Some(parent)=options.get_filename().parent(){if !parent.as_os_str().is_empty(){std::fs::create_dir_all(parent)?;}}
+    if let Some(parent)=options.clone().get_filename().parent(){if !parent.as_os_str().is_empty(){std::fs::create_dir_all(parent)?;}}
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -79,7 +79,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     let applied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM gpt_schema_migrations WHERE version=7").fetch_one(pool).await?;
     if applied==0 {
         let campaigns:i64=sqlx::query_scalar("SELECT COUNT(*) FROM campaigns").fetch_one(pool).await?;
-        let file=pool.connect_options().get_filename().to_path_buf();
+        let file=(*pool.connect_options()).clone().get_filename().to_path_buf();
         if campaigns>0 && file.is_file(){
             let backup=format!("{}.before-gpt-v7-{}.bak",file.display(),uuid::Uuid::new_v4());
             sqlx::query("VACUUM INTO ?").bind(&backup).execute(pool).await?;
