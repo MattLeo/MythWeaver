@@ -63,7 +63,7 @@ fn check_tool(specs:&[Value],call:&ToolCall)->Result<()> {
     let spec=specs.iter().find(|s|s["function"]["name"].as_str()==Some(call.name.as_str())).ok_or_else(||anyhow!("Tool not allowed in current state: {}",call.name))?;
     validate_schema(&spec["function"]["parameters"],&call.input)?;
     if call.name=="award_experience" && !call.input["amount"].as_i64().map(|n|(1..=1500).contains(&n)).unwrap_or(false){return Err(anyhow!("XP out of allowed range"));}
-    if call.name=="advance_time" && !call.input["steps"].as_i64().map(|n|(1..=80).contains(&n)).unwrap_or(false){return Err(anyhow!("Time steps out of range"));}
+    if call.name=="advance_time"{time::activity_seconds(&call.input)?;}
     Ok(())
 }
 async fn check_ownership(pool:&mut sqlx::SqliteConnection,id:&str,call:&ToolCall)->Result<()> {
@@ -81,20 +81,26 @@ async fn execute(pool:&mut sqlx::SqliteConnection,id:&str,call:&ToolCall)->Resul
             let title=call.input["title"].as_str().context("title")?;
             let description=call.input["description"].as_str().context("description")?;
             let status=call.input["status"].as_str().context("status")?;
-            sqlx::query("INSERT INTO narrative_threads(id,campaign_id,title,description,status) VALUES(?,?,?,?,?) ON CONFLICT(campaign_id,title) DO UPDATE SET description=excluded.description,status=excluded.status").bind(Uuid::new_v4().to_string()).bind(id).bind(title).bind(description).bind(status).execute(&mut *pool).await?;
+            let deadline=if let Some(day)=call.input["deadline_day"].as_i64(){
+                let when=time::timestamp(day,call.input["deadline_minute"].as_i64().unwrap_or(0))?;
+                let now=time::get_campaign_time_on(pool,id).await?.context("Missing clock")?.elapsed_seconds;
+                if when<=now{return Err(anyhow!("Quest deadline must be in the future"))}Some(when)
+            }else{None};
+            sqlx::query("INSERT INTO narrative_threads(id,campaign_id,title,description,status,deadline_seconds) VALUES(?,?,?,?,?,?) ON CONFLICT(campaign_id,title) DO UPDATE SET description=excluded.description,status=excluded.status,deadline_seconds=COALESCE(excluded.deadline_seconds,narrative_threads.deadline_seconds)").bind(Uuid::new_v4().to_string()).bind(id).bind(title).bind(description).bind(status).bind(deadline).execute(&mut *pool).await?;
             Ok(json!({"title":title,"status":status}))
         }
         "schedule_development"=>{
-            let day:Option<i64>=sqlx::query_scalar("SELECT current_day FROM campaign_time WHERE campaign_id=?").bind(id).fetch_optional(&mut *pool).await?;
+            let now=time::get_campaign_time_on(pool,id).await?.context("Missing clock")?.elapsed_seconds;
             let due=call.input["due_day"].as_i64().context("due_day")?;
-            if due<=day.unwrap_or(1){return Err(anyhow!("Development must be scheduled for a future day"));}
+            let when=time::timestamp(due,call.input["minute_of_day"].as_i64().unwrap_or(0))?;
+            if when<=now{return Err(anyhow!("Development must be scheduled in the future"));}
             let event_id=Uuid::new_v4().to_string();
-            sqlx::query("INSERT INTO scheduled_developments(id,campaign_id,due_day,description) VALUES(?,?,?,?)").bind(&event_id).bind(id).bind(due).bind(call.input["description"].as_str().context("description")?).execute(&mut *pool).await?;
-            Ok(json!({"id":event_id,"due_day":due}))
+            sqlx::query("INSERT INTO scheduled_developments(id,campaign_id,due_day,description,due_seconds) VALUES(?,?,?,?,?)").bind(&event_id).bind(id).bind(due).bind(call.input["description"].as_str().context("description")?).bind(when).execute(&mut *pool).await?;
+            Ok(json!({"id":event_id,"due_day":due,"due_seconds":when}))
         }
         "surface_development"=>{
             let event_id=call.input["id"].as_str().context("id")?;
-            let done=sqlx::query("UPDATE scheduled_developments SET surfaced=1 WHERE id=? AND campaign_id=? AND surfaced=0 AND due_day<=(SELECT current_day FROM campaign_time WHERE campaign_id=?)").bind(event_id).bind(id).bind(id).execute(&mut *pool).await?;
+            let done=sqlx::query("UPDATE scheduled_developments SET surfaced=1 WHERE id=? AND campaign_id=? AND surfaced=0 AND COALESCE(due_seconds,(due_day-1)*86400)<=(SELECT elapsed_seconds FROM campaign_time WHERE campaign_id=?)").bind(event_id).bind(id).bind(id).execute(&mut *pool).await?;
             if done.rows_affected()!=1{return Err(anyhow!("Development not due or already surfaced"));}
             Ok(json!({"surfaced":event_id}))
         }
@@ -177,8 +183,7 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
         if Uuid::parse_str(&id).is_err(){return Err(anyhow!("Invalid request ID"));}
         // Initialize/synchronize the simulation clock before constructing current scene context.
         let mut world_tx=pool.begin().await?;
-        simulation::tick(&mut *world_tx,cid,&id).await?;
-        consequences::tick(&mut *world_tx,cid,&id).await?;
+        time::tick_on(&mut *world_tx,cid,&id).await?;
         world_tx.commit().await?;
         let camp_time=time::get_campaign_time(pool,cid).await?;
         let journal=campaign::get_story_journal(pool,cid).await?;
@@ -239,11 +244,14 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
                 let actual=if combat::get_active_encounter_on(&mut *tx,cid).await?.is_some(){GameState::Combat}else if shop::get_active_shop_on(&mut *tx,cid).await?.is_some(){GameState::Shopping}else{GameState::Exploration};
                 check_tool(&specs(&actual),&call)?;
                 check_ownership(&mut *tx,cid,&call).await?;
+                if call.name=="advance_time" && (
+                    cp.tools_used.iter().any(|t|t=="advance_time") ||
+                    call.input.get("steps").is_some() && cp.tools_used.iter().any(|t|t=="move_player"||t=="rest")
+                ){return Err(anyhow!("Elapsed time already accounted for; do not duplicate travel, rest or an explicit time charge"));}
                 let mut v=execute(&mut *tx,cid,&call).await?;
                 if v.get("error").is_some(){return Err(anyhow!("{}",v["error"]));}
-                if matches!(call.name.as_str(),"advance_time"|"rest"){
-                    let developments=simulation::tick(&mut *tx,cid,&id).await?;
-                    consequences::tick(&mut *tx,cid,&id).await?;
+                if matches!(call.name.as_str(),"advance_time"|"rest"|"move_player"){
+                    let developments=time::tick_on(&mut *tx,cid,&id).await?;
                     if !developments.is_empty(){v["world_developments"]=json!(developments);}
                 }
                 Ok::<Value,anyhow::Error>(v)
@@ -293,8 +301,26 @@ pub async fn run(state:&AppState,req:SendMessageRequest)->Result<Value>{
         }
         let new_state=match gs{GameState::Combat=>"combat",GameState::Shopping=>"shopping",_=>"exploration"};
         let original:String=sqlx::query_scalar("SELECT input FROM ai_turns WHERE id=?").bind(&id).fetch_one(pool).await?;
-        let response=json!({"type":"narrative","turn_id":id,"content":narrative,"new_state":new_state,"needs_initiative":cp.tools_used.iter().any(|t|t=="start_combat") && gs==GameState::Combat,"needs_shop":cp.tools_used.iter().any(|t|t=="open_shop") && gs==GameState::Shopping,"tools_used":cp.tools_used});
+        let mut response=json!({"type":"narrative","turn_id":id,"content":narrative,"new_state":new_state,"needs_initiative":cp.tools_used.iter().any(|t|t=="start_combat") && gs==GameState::Combat,"needs_shop":cp.tools_used.iter().any(|t|t=="open_shop") && gs==GameState::Shopping,"tools_used":cp.tools_used});
         let mut tx=pool.begin().await?;
+        // A normal completed exploration turn cannot freeze time simply because
+        // the model forgot a clock tool. Charge only once, atomically with its response.
+        if gs==GameState::Exploration && !original.starts_with("[COMBAT RESOLVED") && !original.starts_with("[SHOP CLOSED")
+            && !cp.tools_used.iter().any(|t|matches!(t.as_str(),"advance_time"|"rest"|"move_player"|"open_shop"|"start_combat")) {
+            let seconds=match cp.plan.as_ref().map(|p|&p.intent){
+                Some(planner::Intent::Dialogue)=>120,
+                Some(planner::Intent::Investigation)=>600,
+                Some(planner::Intent::Interaction)=>300,
+                Some(planner::Intent::Travel|planner::Intent::Combat|planner::Intent::Rest|planner::Intent::Shopping)=>0,
+                _=>60,
+            };
+            if seconds>0{
+                let (clock,events)=time::advance_and_tick_on(&mut *tx,cid,&id,seconds,"completed scene activity").await?;
+                response["time"]=json!(clock);
+                response["world_developments"]=json!(events);
+            }
+        }
+        if response.get("time").is_none(){response["time"]=json!(time::get_campaign_time_on(&mut *tx,cid).await?);}
         sqlx::query("INSERT INTO messages(id,session_id,campaign_id,role,content,tool_calls) VALUES(?,?,?,'assistant',?,?)").bind(Uuid::new_v4().to_string()).bind(sid).bind(cid).bind(&narrative).bind(serde_json::to_string(&cp.tools_used)?).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO campaign_events(campaign_id,turn_id,event_type,payload) VALUES(?,?,'scene_resolved',?)").bind(cid).bind(&id).bind(json!({"player_action":original,"narrative":narrative}).to_string()).execute(&mut *tx).await?;
         sqlx::query("UPDATE ai_turns SET status='complete',response=? WHERE id=?").bind(response.to_string()).bind(&id).execute(&mut *tx).await?;
@@ -328,7 +354,7 @@ mod integration_tests{
     use super::*;
     async fn db()->SqlitePool{
         let pool=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        for sql in [include_str!("../../migrations/001_initial_schema.sql"),include_str!("../../migrations/005_ai_turns.sql"),include_str!("../../migrations/006_ai_simulation.sql"),include_str!("../../migrations/007_story_framework.sql")]{
+        for sql in [include_str!("../../migrations/001_initial_schema.sql"),include_str!("../../migrations/005_ai_turns.sql"),include_str!("../../migrations/006_ai_simulation.sql"),include_str!("../../migrations/007_story_framework.sql"),include_str!("../../migrations/008_precise_clock.sql")]{
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
         sqlx::query("INSERT INTO campaigns(id,name) VALUES('c','Campaign'); INSERT INTO campaign_time(id,campaign_id,current_day) VALUES('t','c',1); INSERT INTO players(id,campaign_id,name,race,class,background,cha,level) VALUES('p','c','Hero','Human','Bard','Sage',14,2);").execute(&pool).await.unwrap();
@@ -351,7 +377,7 @@ mod integration_tests{
         let actor=ToolCall{id:"a".into(),name:"define_world_actor".into(),input:json!({"kind":"faction","name":"Guild","goal":"Build a market","outcome":"A market opens","duration_days":2,"resources":5,"daily_cost":1})};
         simulation::execute(&mut *tx,"c",&actor).await.unwrap();
         sqlx::query("INSERT INTO scheduled_developments(id,campaign_id,due_day,description) VALUES('due','c',2,'Festival begins')").execute(&mut *tx).await.unwrap();
-        sqlx::query("UPDATE campaign_time SET current_day=3 WHERE campaign_id='c'").execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE campaign_time SET current_day=3,elapsed_seconds=201600 WHERE campaign_id='c'").execute(&mut *tx).await.unwrap();
         assert_eq!(simulation::tick(&mut *tx,"c","turn").await.unwrap().len(),2);
         assert!(simulation::tick(&mut *tx,"c","turn").await.unwrap().is_empty());
         tx.commit().await.unwrap();
@@ -382,11 +408,73 @@ mod integration_tests{
         let price:(i64,i64)=sqlx::query_as("SELECT price_pp,price_gp FROM shop_items").fetch_one(&mut *tx).await.unwrap();
         assert_eq!(price,(1,5));
         tx.commit().await.unwrap();
-        sqlx::query("UPDATE campaign_time SET current_day=4 WHERE campaign_id='c'").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE campaign_time SET current_day=4,elapsed_seconds=288000 WHERE campaign_id='c'").execute(&pool).await.unwrap();
         let mut tx=pool.begin().await.unwrap();
         consequences::tick(&mut *tx,"c","turn").await.unwrap();
         assert_eq!(consequences::market(&mut *tx,"c").await.unwrap(),(0,0));
         tx.commit().await.unwrap();
+    }
+    #[tokio::test]
+    async fn precise_clock_schedules_same_day_events_and_deadlines(){
+        let pool=db().await;
+        let mut tx=pool.begin().await.unwrap();
+        let before=time::get_campaign_time_on(&mut *tx,"c").await.unwrap().unwrap();
+        assert_eq!(before.elapsed_seconds,28800);
+        let due=before.elapsed_seconds+600;
+        sqlx::query("INSERT INTO scheduled_developments(id,campaign_id,due_day,description,due_seconds) VALUES('same','c',1,'Meeting starts',?)").bind(due).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO narrative_threads(id,campaign_id,title,description,status,deadline_seconds) VALUES('quest','c','Deliver letter','Before meeting','open',?)").bind(due).execute(&mut *tx).await.unwrap();
+        let (clock,events)=time::advance_and_tick_on(&mut *tx,"c","first",599,"wait").await.unwrap();
+        assert_eq!(clock.elapsed_seconds,29399);
+        assert!(events.is_empty());
+        let (clock,events)=time::advance_and_tick_on(&mut *tx,"c","second",1,"wait").await.unwrap();
+        assert_eq!(clock.elapsed_seconds,due);
+        assert_eq!(events.len(),2);
+        assert!(time::tick_on(&mut *tx,"c","retry").await.unwrap().is_empty());
+        let status:String=sqlx::query_scalar("SELECT status FROM narrative_threads WHERE id='quest'").fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(status,"failed");
+        tx.rollback().await.unwrap();
+        let restored=time::get_campaign_time(&pool,"c").await.unwrap().unwrap();
+        assert_eq!(restored.elapsed_seconds,28800);
+    }
+    #[tokio::test]
+    async fn travel_rest_and_shop_use_precise_durations(){
+        let pool=db().await;
+        sqlx::query("INSERT INTO locations(id,campaign_id,name,description) VALUES('a','c','A','A'),('b','c','B','B'); UPDATE players SET current_location_id='a' WHERE id='p';").execute(&pool).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        time::set_route_on(&mut *tx,"c","a","b",4800,"difficult").await.unwrap();
+        let call=ToolCall{id:"walk".into(),name:"move_player".into(),input:json!({"location_id":"b"})};
+        let v=execute(&mut *tx,"c",&call).await.unwrap();
+        assert_eq!(v["elapsed_seconds"],7200);
+        let v=execute(&mut *tx,"c",&call).await.unwrap();
+        assert_eq!(v["elapsed_seconds"],0);
+        let rest=ToolCall{id:"rest".into(),name:"rest".into(),input:json!({"rest_type":"long"})};
+        let v=execute(&mut *tx,"c",&rest).await.unwrap();
+        assert_eq!(v["elapsed_seconds"],28800);
+        assert_eq!(v["time"]["elapsed_seconds"],64800);
+        let short=ToolCall{id:"short".into(),name:"rest".into(),input:json!({"rest_type":"short"})};
+        let v=execute(&mut *tx,"c",&short).await.unwrap();
+        assert_eq!(v["elapsed_seconds"],3600);
+        shop::open_shop_on(&mut *tx,"c","Merchant","general",None,vec![]).await.unwrap();
+        tx.commit().await.unwrap();
+        let closed=shop::close_shop(&pool,"c").await.unwrap();
+        assert_eq!(closed["time"]["elapsed_seconds"],69000);
+        let _=shop::close_shop(&pool,"c").await.unwrap();
+        assert_eq!(time::get_campaign_time(&pool,"c").await.unwrap().unwrap().elapsed_seconds,69000);
+    }
+    #[tokio::test]
+    async fn migration_keeps_legacy_day_and_consequence_timing(){
+        let pool=sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        for sql in [include_str!("../../migrations/001_initial_schema.sql"),include_str!("../../migrations/005_ai_turns.sql"),include_str!("../../migrations/006_ai_simulation.sql"),include_str!("../../migrations/007_story_framework.sql")]{
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO campaigns(id,name) VALUES('c','Legacy'); INSERT INTO campaign_time(id,campaign_id,current_day,time_of_day) VALUES('t','c',2,'evening'); INSERT INTO sessions(id,campaign_id) VALUES('s','c'); INSERT INTO ai_turns(id,campaign_id,session_id,input,status,checkpoint,response) VALUES('turn','c','s','act','complete','{}','{}'); INSERT INTO story_consequences(id,campaign_id,turn_id,kind,description,evidence,due_step,end_step) VALUES('effect','c','turn','story','event','quote',13,21); INSERT INTO chronicle_jobs(turn_id,campaign_id,game_step) VALUES('turn','c',13);").execute(&pool).await.unwrap();
+        sqlx::query(include_str!("../../migrations/008_precise_clock.sql")).execute(&pool).await.unwrap();
+        let t=time::get_campaign_time(&pool,"c").await.unwrap().unwrap();
+        assert_eq!((t.current_day,t.elapsed_seconds),(2,158400));
+        let dates:(i64,i64)=sqlx::query_as("SELECT due_seconds,end_seconds FROM story_consequences").fetch_one(&pool).await.unwrap();
+        assert_eq!(dates,(158400,244800));
+        let job:i64=sqlx::query_scalar("SELECT game_seconds FROM chronicle_jobs").fetch_one(&pool).await.unwrap();
+        assert_eq!(job,158400);
     }
     #[tokio::test]
     async fn persisted_effect_consumed_only_on_commit(){

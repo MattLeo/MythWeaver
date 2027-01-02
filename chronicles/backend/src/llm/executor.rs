@@ -28,9 +28,11 @@ pub async fn execute_tool(
                 Some(l) => {
                     let npcs = world::get_npcs_at_location_on(pool, &l.id).await?;
                     let connections = world::get_connected_locations_on(pool, &l.id).await?;
+                    let routes:Vec<(String,String,Option<i64>,String)>=sqlx::query_as("SELECT from_location,to_location,distance_meters,terrain FROM location_connections WHERE campaign_id=? AND (from_location=? OR to_location=?) AND is_hidden=0").bind(campaign_id).bind(&l.id).bind(&l.id).fetch_all(&mut *pool).await?;
                     Ok(json!({
                         "location": l,
                         "npcs_present": npcs,
+                        "routes_from_to_distance_meters_terrain":routes,
                         "connected_locations": connections.iter().map(|c| json!({
                             "id": c.id, "name": c.name
                         })).collect::<Vec<_>>()
@@ -118,6 +120,7 @@ pub async fn execute_tool(
                     pool, campaign_id, connect_id, &loc.id,
                     args["travel_notes"].as_str()
                 ).await?;
+                if let Some(distance)=args["distance_meters"].as_i64(){time::set_route_on(pool,campaign_id,connect_id,&loc.id,distance,args["terrain"].as_str().unwrap_or("normal")).await?;}
             }
             Ok(json!({"location": loc, "message": "Location created"}))
         }
@@ -171,19 +174,27 @@ pub async fn execute_tool(
             Ok(json!({"message": "Location updated", "location_id": loc_id}))
         }
 
+        "set_travel_route" => {
+            let from=args["from_location"].as_str().unwrap_or("");let to=args["to_location"].as_str().unwrap_or("");
+            let distance=args["distance_meters"].as_i64().unwrap_or(0);let terrain=args["terrain"].as_str().unwrap_or("normal");
+            time::set_route_on(pool,campaign_id,from,to,distance,terrain).await?;
+            Ok(json!({"route_saved":true,"duration_seconds":time::travel_seconds(distance,terrain)?}))
+        }
         "move_player" => {
             let p = player::get_player_by_campaign_on(pool, campaign_id).await?
                 .ok_or_else(|| anyhow::anyhow!("No player found"))?;
             let loc_id = args["location_id"].as_str().unwrap_or("");
             let loc = world::get_location_on(pool, loc_id).await?;
-            if loc.is_none() {
+            if !loc.as_ref().is_some_and(|l|l.campaign_id==campaign_id) {
                 return Ok(json!({
                     "error": "Location not found. Call create_location first.",
                     "location_id": loc_id
                 }));
             }
+            let seconds=time::travel_duration_on(pool,campaign_id,p.current_location_id.as_deref(),loc_id).await?;
+            if seconds>0{time::advance_seconds_on(pool,campaign_id,seconds,"travel").await?;}
             player::update_player_location_on(pool, &p.id, loc_id).await?;
-            Ok(json!({"message": "Player moved", "new_location": loc}))
+            Ok(json!({"message": "Player moved", "new_location": loc,"elapsed_seconds":seconds,"time":time::get_campaign_time_on(pool,campaign_id).await?}))
         }
 
         "update_currency" => {
@@ -442,9 +453,9 @@ pub async fn execute_tool(
                     .execute(&mut *pool)
                     .await?;
                 }
-                time::advance_time_on(pool, campaign_id, 8, "long rest").await?;
+                let new_time=time::advance_seconds_on(pool, campaign_id, time::LONG_REST_SECONDS, "long rest").await?;
                 Ok(json!({
-                    "message": "Long rest complete",
+                    "message": "Long rest complete","time":new_time,"elapsed_seconds":time::LONG_REST_SECONDS,
                     "hp_restored": p.max_hp - p.current_hp,
                     "new_hp": p.max_hp,
                     "abilities_refreshed": "all"
@@ -473,9 +484,9 @@ pub async fn execute_tool(
                     .await?;
                 }
 
-                time::advance_time_on(pool, campaign_id, 1, "short rest").await?;
+                let new_time=time::advance_seconds_on(pool, campaign_id, time::SHORT_REST_SECONDS, "short rest").await?;
                 Ok(json!({
-                    "message": "Short rest complete",
+                    "message": "Short rest complete","time":new_time,"elapsed_seconds":time::SHORT_REST_SECONDS,
                     "abilities_refreshed": "short_rest only"
                 }))
             }
@@ -524,10 +535,10 @@ pub async fn execute_tool(
 
         // ── Time ──────────────────────────────────────────────────────────────
         "advance_time" => {
-            let steps = parse_i64(&args["steps"]).max(1);
+            let seconds=time::activity_seconds(args)?;
             let reason = args["reason"].as_str().unwrap_or("");
-            let new_time = time::advance_time_on(pool, campaign_id, steps, reason).await?;
-            Ok(json!(new_time))
+            let new_time = time::advance_seconds_on(pool, campaign_id, seconds, reason).await?;
+            Ok(json!({"time":new_time,"elapsed_seconds":seconds}))
         }
 
         // ── Events ────────────────────────────────────────────────────────────

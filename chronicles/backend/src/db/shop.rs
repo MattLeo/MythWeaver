@@ -424,36 +424,39 @@ pub async fn close_shop(
     pool: &SqlitePool,
     campaign_id: &str,
 ) -> Result<Value> {
+    let mut tx=pool.begin().await?;
     let session = sqlx::query_as::<_, ShopSession>(
         "SELECT * FROM shop_sessions WHERE campaign_id = ? AND status = 'open' LIMIT 1"
     )
     .bind(campaign_id)
-    .fetch_optional(pool).await?;
+    .fetch_optional(&mut *tx).await?;
 
     let session = match session {
         Some(s) => s,
         None => return Ok(json!({"error": "No active shop"})),
     };
 
-    sqlx::query(
-        "UPDATE shop_sessions SET status = 'closed', updated_at = datetime('now') WHERE id = ?"
-    )
-    .bind(&session.id)
-    .execute(pool).await?;
+    let closed=sqlx::query("UPDATE shop_sessions SET status='closed',updated_at=datetime('now') WHERE id=? AND status='open'")
+        .bind(&session.id).execute(&mut *tx).await?.rows_affected();
+    anyhow::ensure!(closed==1,"Shop already closed");
+    let source=format!("shop:{}:close",session.id);
+    let (clock,events)=crate::db::time::advance_and_tick_on(&mut *tx,campaign_id,&source,crate::db::time::SHOP_VISIT_SECONDS,"shop visit").await?;
 
     // Get transaction summary
     let transactions = sqlx::query_as::<_, ShopTransaction>(
         "SELECT * FROM shop_transactions WHERE shop_session_id = ?"
     )
     .bind(&session.id)
-    .fetch_all(pool).await?;
+    .fetch_all(&mut *tx).await?;
 
     let purchased: Vec<&ShopTransaction> = transactions.iter()
         .filter(|t| t.transaction_type == "buy").collect();
     let sold: Vec<&ShopTransaction> = transactions.iter()
         .filter(|t| t.transaction_type == "sell").collect();
 
+    tx.commit().await?;
     Ok(json!({
+        "time":clock,"world_developments":events,
         "session_closed": true,
         "shop_name": session.shop_name,
         "items_purchased": purchased.iter().map(|t| &t.item_name).collect::<Vec<_>>(),

@@ -555,6 +555,7 @@ pub struct Companion {
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct CampaignTime {
+    pub elapsed_seconds: i64,
     pub id: String,
     pub campaign_id: String,
     pub time_of_day: String,

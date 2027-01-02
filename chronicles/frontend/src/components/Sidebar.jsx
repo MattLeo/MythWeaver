@@ -118,7 +118,7 @@ export default function Sidebar({
         {/* Time */}
         {campaignTime && (
           <div className="time-display">
-            ☽ {campaignTime.time_of_day} · Day {campaignTime.current_day} · {campaignTime.season}
+            {Number.isFinite(campaignTime.elapsed_seconds) ? `${String(Math.floor(campaignTime.elapsed_seconds % 86400 / 3600)).padStart(2, '0')}:${String(Math.floor(campaignTime.elapsed_seconds % 3600 / 60)).padStart(2, '0')}` : '☽'} · {campaignTime.time_of_day.replaceAll('_', ' ')} · Day {campaignTime.current_day} · {campaignTime.season}
           </div>
         )}
 

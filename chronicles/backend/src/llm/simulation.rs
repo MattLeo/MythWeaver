@@ -17,8 +17,8 @@ async fn event(conn:&mut SqliteConnection,cid:&str,turn:&str,kind:&str,payload:V
     Ok(())
 }
 pub async fn tick(conn:&mut SqliteConnection,cid:&str,turn:&str)->Result<Vec<Value>>{
-    let day:Option<i64>=sqlx::query_scalar("SELECT current_day FROM campaign_time WHERE campaign_id=?").bind(cid).fetch_optional(&mut *conn).await?;
-    let Some(day)=day else{return Ok(vec![])};
+    let clock:Option<(i64,i64)>=sqlx::query_as("SELECT current_day,elapsed_seconds FROM campaign_time WHERE campaign_id=?").bind(cid).fetch_optional(&mut *conn).await?;
+    let Some((day,now))=clock else{return Ok(vec![])};
     let last:Option<i64>=sqlx::query_scalar("SELECT last_day FROM world_clock WHERE campaign_id=?").bind(cid).fetch_optional(&mut *conn).await?;
     let start=last.unwrap_or(day);
     if day<start {bail!("Campaign clock moved backwards");}
@@ -44,10 +44,10 @@ pub async fn tick(conn:&mut SqliteConnection,cid:&str,turn:&str)->Result<Vec<Val
         }
     }
     // Canonize due off-screen developments exactly once, even if the DM never surfaces them.
-    let due:Vec<(String,i64,String)>=sqlx::query_as("SELECT id,due_day,description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 AND due_day<=? ORDER BY due_day,id").bind(cid).bind(day).fetch_all(&mut *conn).await?;
-    for (id,due_day,description) in due{
+    let due:Vec<(String,i64,i64,String)>=sqlx::query_as("SELECT id,due_day,COALESCE(due_seconds,(due_day-1)*86400),description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 AND COALESCE(due_seconds,(due_day-1)*86400)<=? ORDER BY COALESCE(due_seconds,(due_day-1)*86400),id").bind(cid).bind(now).fetch_all(&mut *conn).await?;
+    for (id,due_day,due_seconds,description) in due{
         sqlx::query("UPDATE scheduled_developments SET surfaced=1 WHERE id=? AND campaign_id=? AND surfaced=0").bind(&id).bind(cid).execute(&mut *conn).await?;
-        let payload=json!({"development_id":id,"day":due_day,"outcome":description});
+        let payload=json!({"development_id":id,"day":due_day,"due_seconds":due_seconds,"outcome":description});
         event(conn,cid,turn,"scheduled_development_occurred",payload.clone()).await?;
         sqlx::query("INSERT INTO world_facts(id,campaign_id,category,title,content) VALUES(?,?,'world_simulation',?,?)").bind(Uuid::new_v4().to_string()).bind(cid).bind(format!("Development on day {}",due_day)).bind(&description).execute(&mut *conn).await?;
         outcomes.push(payload);

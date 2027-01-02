@@ -783,29 +783,22 @@ pub async fn end_player_turn(
 }
 
 async fn advance_turn(pool: &SqlitePool, campaign_id: &str) -> Result<()> {
-    let enc = get_active_encounter(pool, campaign_id).await?
-        .ok_or_else(|| anyhow::anyhow!("No active encounter"))?;
-
-    let turn_order: Vec<TurnParticipant> = enc.turn_order_json
-        .as_deref()
-        .and_then(|j| serde_json::from_str(j).ok())
-        .unwrap_or_default();
-
-    let count = turn_order.len() as i64;
-    if count == 0 { return Ok(()); }
-
-    let new_index = (enc.turn_index + 1) % count;
-    let new_round = if new_index == 0 { enc.round_number + 1 } else { enc.round_number };
-
-    sqlx::query(
-        "UPDATE combat_encounters SET
-            turn_index = ?, round_number = ?,
-            updated_at = datetime('now')
-         WHERE id = ?"
-    )
-    .bind(new_index).bind(new_round).bind(&enc.id)
-    .execute(pool).await?;
-
+    let mut tx=pool.begin().await?;
+    let enc=get_active_encounter_on(&mut *tx,campaign_id).await?
+        .ok_or_else(||anyhow::anyhow!("No active encounter"))?;
+    let turn_order:Vec<TurnParticipant>=enc.turn_order_json.as_deref().and_then(|j|serde_json::from_str(j).ok()).unwrap_or_default();
+    let count=turn_order.len() as i64;
+    if count==0{return Ok(())}
+    let new_index=(enc.turn_index+1)%count;
+    let new_round=if new_index==0{enc.round_number+1}else{enc.round_number};
+    let n=sqlx::query("UPDATE combat_encounters SET turn_index=?,round_number=?,updated_at=datetime('now') WHERE id=? AND status='active' AND turn_index=? AND round_number=?")
+        .bind(new_index).bind(new_round).bind(&enc.id).bind(enc.turn_index).bind(enc.round_number).execute(&mut *tx).await?.rows_affected();
+    anyhow::ensure!(n==1,"Combat turn changed concurrently");
+    if new_round>enc.round_number{
+        let source=format!("combat:{}:round:{}",enc.id,enc.round_number);
+        crate::db::time::advance_and_tick_on(&mut *tx,campaign_id,&source,crate::db::time::COMBAT_ROUND_SECONDS,"completed combat round").await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

@@ -47,7 +47,7 @@ pub async fn build(pool:&SqlitePool,p:&Player,input:&str)->Result<String>{
         if !facts.iter().any(|f|f["id"].as_i64()==Some(id)){facts.push(json!({"id":id,"subject":subject,"memory":cap(&content,300),"quote":cap(&evidence,160)}));}
     }
     let chapters:Vec<String>=sqlx::query_scalar("SELECT summary FROM story_chapters WHERE campaign_id=? ORDER BY rowid DESC LIMIT 3").bind(cid).fetch_all(pool).await?;
-    let effects=sqlx::query_as::<_,super::consequences::Consequence>("SELECT id,kind,location_id,npc_id,description,amount,disposition,due_step,end_step,stage,status FROM story_consequences WHERE campaign_id=? AND status='active' AND (location_id IS NULL OR location_id=?) ORDER BY due_step,id LIMIT 16")
+    let effects=sqlx::query_as::<_,super::consequences::Consequence>("SELECT id,kind,location_id,npc_id,description,amount,disposition,due_seconds,end_seconds,stage,status FROM story_consequences WHERE campaign_id=? AND status='active' AND (location_id IS NULL OR location_id=?) ORDER BY due_seconds,id LIMIT 16")
         .bind(cid).bind(&p.current_location_id).fetch_all(pool).await?;
     // Keep whole JSON records, not a truncated JSON document. Allocate budgets independently.
     let mut remaining=9500usize;

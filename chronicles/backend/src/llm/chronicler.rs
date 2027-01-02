@@ -6,7 +6,7 @@ use sqlx::{SqliteConnection,SqlitePool};
 use super::{consequences,memory::cap,LlmClient};
 
 #[derive(Debug,sqlx::FromRow)]
-struct Job {turn_id:String,campaign_id:String,location_id:Option<String>,game_step:i64,attempts:i64}
+struct Job {turn_id:String,campaign_id:String,location_id:Option<String>,game_seconds:i64,attempts:i64}
 #[derive(Debug,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fact {subject_kind:String,subject_id:String,content:String,evidence:String,importance:i64}
@@ -22,13 +22,13 @@ fn evidence(quote:&str,narrative:&str)->bool{
 pub async fn enqueue(conn:&mut SqliteConnection,cid:&str,turn:&str)->Result<()> {
     let loc:Option<String>=sqlx::query_scalar("SELECT current_location_id FROM players WHERE campaign_id=? LIMIT 1").bind(cid).fetch_optional(&mut *conn).await?.flatten();
     let step=consequences::now(conn,cid).await?;
-    sqlx::query("INSERT OR IGNORE INTO chronicle_jobs(turn_id,campaign_id,location_id,game_step) VALUES(?,?,?,?)")
+    sqlx::query("INSERT OR IGNORE INTO chronicle_jobs(turn_id,campaign_id,location_id,game_seconds) VALUES(?,?,?,?)")
         .bind(turn).bind(cid).bind(loc).bind(step).execute(&mut *conn).await?;
     Ok(())
 }
 async fn claim(pool:&SqlitePool)->Result<Option<Job>>{
     // UPDATE RETURNING claims a single job atomically; no DB lock survives the model call.
-    Ok(sqlx::query_as("UPDATE chronicle_jobs SET status='running',attempts=attempts+1 WHERE turn_id=(SELECT turn_id FROM chronicle_jobs WHERE status='queued' AND available_at<=unixepoch() ORDER BY rowid LIMIT 1) RETURNING turn_id,campaign_id,location_id,game_step,attempts").fetch_optional(pool).await?)
+    Ok(sqlx::query_as("UPDATE chronicle_jobs SET status='running',attempts=attempts+1 WHERE turn_id=(SELECT turn_id FROM chronicle_jobs WHERE status='queued' AND available_at<=unixepoch() ORDER BY rowid LIMIT 1) RETURNING turn_id,campaign_id,location_id,game_seconds,attempts").fetch_optional(pool).await?)
 }
 pub async fn recover(pool:&SqlitePool)->Result<()>{
     sqlx::query("UPDATE chronicle_jobs SET status=CASE WHEN attempts>=5 THEN 'failed' ELSE 'queued' END, error='interrupted before completion' WHERE status='running'").execute(pool).await?;
@@ -93,7 +93,7 @@ async fn process(pool:&SqlitePool,llm:&LlmClient,job:&Job)->Result<()>{
         if p.kind=="investigation"&&!["witness","saw","seen","reported","discovered","noticed"].iter().any(|w|quote.contains(*w)){continue}
         if matches!(p.kind.as_str(),"price_change"|"shortage")&&!["stock","supply","supplies","market","goods","shipment","trade","prices"].iter().any(|w|quote.contains(*w)){continue}
         if p.kind=="disposition_change"&&!entities.iter().any(|(kind,id,name)|kind=="npc"&&Some(id.as_str())==p.npc_id.as_deref()&&quote.contains(&name.to_lowercase())){continue}
-        consequences::propose(&mut *tx,&job.campaign_id,&job.turn_id,job.location_id.as_deref(),job.game_step,p).await?;
+        consequences::propose(&mut *tx,&job.campaign_id,&job.turn_id,job.location_id.as_deref(),job.game_seconds,p).await?;
     }
     if let Some(chapter)=chapter{
         sqlx::query("INSERT OR IGNORE INTO story_chapters(turn_id,campaign_id,summary) VALUES(?,?,?)").bind(&job.turn_id).bind(&job.campaign_id).bind(chapter).execute(&mut *tx).await?;

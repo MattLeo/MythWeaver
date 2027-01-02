@@ -20,14 +20,11 @@ pub struct Proposal {
 pub struct Consequence {
     pub id: String, pub kind: String, pub location_id: Option<String>, pub npc_id: Option<String>,
     pub description: String, pub amount: i64, pub disposition: Option<String>,
-    pub due_step: i64, pub end_step: i64, pub stage: i64, pub status: String,
+    pub due_seconds: i64, pub end_seconds: i64, pub stage: i64, pub status: String,
 }
 pub async fn now(conn: &mut SqliteConnection, cid: &str) -> Result<i64> {
-    let t: Option<(i64,String)> = sqlx::query_as("SELECT current_day,time_of_day FROM campaign_time WHERE campaign_id=?")
-        .bind(cid).fetch_optional(&mut *conn).await?;
-    Ok(t.map(|(day,period)| day.saturating_sub(1).saturating_mul(8).saturating_add(
-        ["dawn","morning","midday","afternoon","dusk","evening","night","deep_night"]
-        .iter().position(|p| *p==period.as_str()).unwrap_or(1) as i64)).unwrap_or(0))
+    let t:Option<i64>=sqlx::query_scalar("SELECT elapsed_seconds FROM campaign_time WHERE campaign_id=?").bind(cid).fetch_optional(&mut *conn).await?;
+    Ok(t.unwrap_or(0))
 }
 pub async fn propose(conn: &mut SqliteConnection, cid: &str, turn: &str, location: Option<&str>, step: i64, p: &Proposal) -> Result<bool> {
     if p.description.trim().is_empty() || p.description.chars().count()>500 { return Ok(false); }
@@ -47,9 +44,9 @@ pub async fn propose(conn: &mut SqliteConnection, cid: &str, turn: &str, locatio
         },
         _=>return Ok(false),
     }
-    let due=step.saturating_add(p.delay_days.clamp(0,14)*8);
-    let end=due.saturating_add(p.duration_days.clamp(1,30).max(if p.kind=="investigation"{3}else{1})*8);
-    let changed=sqlx::query("INSERT OR IGNORE INTO story_consequences(id,campaign_id,turn_id,location_id,npc_id,kind,description,evidence,amount,disposition,due_step,end_step) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+    let due=step.saturating_add(p.delay_days.clamp(0,14)*crate::db::time::DAY_SECONDS);
+    let end=due.saturating_add(p.duration_days.clamp(1,30).max(if p.kind=="investigation"{3}else{1})*crate::db::time::DAY_SECONDS);
+    let changed=sqlx::query("INSERT OR IGNORE INTO story_consequences(id,campaign_id,turn_id,location_id,npc_id,kind,description,evidence,amount,disposition,due_seconds,end_seconds) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(cid).bind(turn).bind(location).bind(npc).bind(&p.kind)
         .bind(&p.description).bind(&p.evidence).bind(amount).bind(disposition).bind(due).bind(end)
         .execute(&mut *conn).await?.rows_affected();
@@ -57,15 +54,15 @@ pub async fn propose(conn: &mut SqliteConnection, cid: &str, turn: &str, locatio
 }
 pub async fn tick(conn: &mut SqliteConnection, cid: &str, turn: &str) -> Result<()> {
     let now=now(conn,cid).await?;
-    let rows=sqlx::query_as::<_,Consequence>("SELECT id,kind,location_id,npc_id,description,amount,disposition,due_step,end_step,stage,status FROM story_consequences WHERE campaign_id=? AND status!='ended' AND due_step<=? ORDER BY due_step,id")
+    let rows=sqlx::query_as::<_,Consequence>("SELECT id,kind,location_id,npc_id,description,amount,disposition,due_seconds,end_seconds,stage,status FROM story_consequences WHERE campaign_id=? AND status!='ended' AND due_seconds<=? ORDER BY due_seconds,id")
         .bind(cid).bind(now).fetch_all(&mut *conn).await?;
     for c in rows {
-        let stage=if c.kind=="investigation"{(1+(now-c.due_step)/8).min(3)}else{0};
+        let stage=if c.kind=="investigation"{(1+(now-c.due_seconds)/crate::db::time::DAY_SECONDS).min(3)}else{0};
         let status=if c.kind=="disposition_change" {
             sqlx::query("UPDATE npcs SET disposition=?,updated_at=datetime('now') WHERE id=? AND campaign_id=? AND is_alive=1")
                 .bind(&c.disposition).bind(&c.npc_id).bind(cid).execute(&mut *conn).await?;
             "ended"
-        }else if now>=c.end_step && c.status=="active" && (c.kind!="investigation" || c.stage==3) {"ended"}else{"active"};
+        }else if now>=c.end_seconds {"ended"}else{"active"};
         if status!=c.status || stage!=c.stage {
             sqlx::query("UPDATE story_consequences SET status=?,stage=? WHERE id=? AND campaign_id=?").bind(status).bind(stage).bind(&c.id).bind(cid).execute(&mut *conn).await?;
             sqlx::query("INSERT INTO campaign_events(campaign_id,turn_id,event_type,payload) VALUES(?,?,'consequence_changed',?)")

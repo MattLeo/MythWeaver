@@ -76,19 +76,21 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
     sqlx::query(include_str!("../../migrations/006_ai_simulation.sql")).execute(pool).await?;
     // Track the new migration separately from the legacy idempotent GPT schemas.
     sqlx::query("CREATE TABLE IF NOT EXISTS gpt_schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')))").execute(pool).await?;
-    let applied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM gpt_schema_migrations WHERE version=7").fetch_one(pool).await?;
+    for (version,migration) in [(7_i64,include_str!("../../migrations/007_story_framework.sql")),(8_i64,include_str!("../../migrations/008_precise_clock.sql"))] {
+    let applied:i64=sqlx::query_scalar("SELECT COUNT(*) FROM gpt_schema_migrations WHERE version=?").bind(version).fetch_one(pool).await?;
     if applied==0 {
         let campaigns:i64=sqlx::query_scalar("SELECT COUNT(*) FROM campaigns").fetch_one(pool).await?;
         let file=(*pool.connect_options()).clone().get_filename().to_path_buf();
         if campaigns>0 && file.is_file(){
-            let backup=format!("{}.before-gpt-v7-{}.bak",file.display(),uuid::Uuid::new_v4());
+            let backup=format!("{}.before-gpt-v{}-{}.bak",file.display(),version,uuid::Uuid::new_v4());
             sqlx::query("VACUUM INTO ?").bind(&backup).execute(pool).await?;
             tracing::info!("Saved pre-v7 backup: {}",backup);
         }
         let mut tx=pool.begin().await?;
-        sqlx::query(include_str!("../../migrations/007_story_framework.sql")).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO gpt_schema_migrations(version) VALUES(7)").execute(&mut *tx).await?;
+        sqlx::query(migration).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO gpt_schema_migrations(version) VALUES(?)").bind(version).execute(&mut *tx).await?;
         tx.commit().await?;
+    }
     }
     tracing::info!("Database migrations complete");
     Ok(())

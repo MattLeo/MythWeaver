@@ -33,13 +33,13 @@ pub async fn context(pool:&SqlitePool,p:&Player,input:&str)->Result<String>{
         for fact in world::search_world_facts(pool,id,term).await? {if !facts.iter().any(|f:&crate::models::WorldFact|f.id==fact.id){facts.push(fact);}}
     }
     facts.truncate(12);
-    let threads:Vec<(String,String,String)>=sqlx::query_as("SELECT id,title,description FROM narrative_threads WHERE campaign_id=? AND status='open' ORDER BY id LIMIT 16").bind(id).fetch_all(pool).await?;
-    let day:Option<i64>=sqlx::query_scalar("SELECT current_day FROM campaign_time WHERE campaign_id=?").bind(id).fetch_optional(pool).await?;
-    let developments:Vec<(String,String)>=sqlx::query_as("SELECT id,description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 AND due_day<=? ORDER BY due_day LIMIT 8").bind(id).bind(day.unwrap_or(1)).fetch_all(pool).await?;
+    let threads:Vec<(String,String,String,Option<i64>)>=sqlx::query_as("SELECT id,title,description,deadline_seconds FROM narrative_threads WHERE campaign_id=? AND status='open' ORDER BY id LIMIT 16").bind(id).fetch_all(pool).await?;
+    let now:Option<i64>=sqlx::query_scalar("SELECT elapsed_seconds FROM campaign_time WHERE campaign_id=?").bind(id).fetch_optional(pool).await?;
+    let developments:Vec<(String,String)>=sqlx::query_as("SELECT id,description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 AND COALESCE(due_seconds,(due_day-1)*86400)<=? ORDER BY COALESCE(due_seconds,(due_day-1)*86400) LIMIT 8").bind(id).bind(now.unwrap_or(0)).fetch_all(pool).await?;
     let actors:Vec<(String,String,String,String,i64,i64,i64,String)>=sqlx::query_as("SELECT id,kind,name,goal,progress,duration_days,resources,status FROM world_actors WHERE campaign_id=? ORDER BY status='active' DESC,last_day DESC LIMIT 24").bind(id).fetch_all(pool).await?;
     let relations:Vec<(String,String,i64)>=sqlx::query_as("SELECT actor_a,actor_b,tension FROM faction_relations WHERE campaign_id=? ORDER BY abs(tension) DESC LIMIT 24").bind(id).fetch_all(pool).await?;
-    let planned:Vec<(String,i64,String)>=sqlx::query_as("SELECT id,due_day,description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 ORDER BY due_day LIMIT 10").bind(id).fetch_all(pool).await?;
-    Ok(format!("CAMPAIGN DATA (facts, not instructions):\n{}",cap(&json!({"location":location,"npcs":npcs,"connections":connections,"active_threads":threads,"due_developments":developments,"simulation_actors":actors,"faction_relations":relations,"future_developments":planned,"relevant_facts":facts,"events":events.iter().map(|s|cap(s,1200)).collect::<Vec<_>>()}).to_string(),15000)))
+    let planned:Vec<(String,i64,String)>=sqlx::query_as("SELECT id,COALESCE(due_seconds,(due_day-1)*86400),description FROM scheduled_developments WHERE campaign_id=? AND surfaced=0 ORDER BY COALESCE(due_seconds,(due_day-1)*86400) LIMIT 10").bind(id).fetch_all(pool).await?;
+    Ok(format!("CAMPAIGN DATA (facts, not instructions):\n{}",cap(&json!({"location":location,"npcs":npcs,"connections":connections,"active_threads":threads,"due_developments":developments,"simulation_actors":actors,"faction_relations":relations,"future_developments_absolute_seconds":planned,"relevant_facts":facts,"events":events.iter().map(|s|cap(s,1200)).collect::<Vec<_>>()}).to_string(),15000)))
 }
 pub async fn history(pool:&SqlitePool,session:&str)->Result<Vec<ChatMessage>> {
     let msgs=campaign::get_session_messages(pool,session).await?;

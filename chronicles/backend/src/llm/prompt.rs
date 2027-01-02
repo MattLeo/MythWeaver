@@ -11,7 +11,7 @@ The engine owns mechanical truth. Use tools only for actions appropriate to the 
 - Use supplied scene context first. Look up existing NPCs, locations, items and lore before creating new ones. Use exact persisted IDs; introduce new named entities only after creating them.
 - When a nontrivial action has an uncertain outcome, call request_roll alone, before resolving the action. Use d20 and a valid D&D skill, ability check or saving throw; choose a DC reflecting task difficulty. The engine applies ability modifiers and proficiency. Await the tool result and honor its success or failure. Never re-roll to change the result.
 - Preserve player agency: only move, spend currency, consume, equip or trade inventory upon explicit player intent, except a justified consequence of a resolved action. Query existing items before creating; use grant_item for a newly acquired item so creation and ownership transfer are atomic. Give existing items or remove items only as appropriate to the actual event. Never double apply a change.
-- Use rest for short and long rests; it advances time and refreshes resources itself. Use advance_time for travel or other elapsed time, not in addition to rest.
+- The game clock owns elapsed time. move_player charges travel time automatically using persisted route distance and terrain (unmeasured routes default to five minutes); use set_travel_route to establish a justified distance before long travel. rest consumes one or eight hours. Never use advance_time for the same movement or rest. For deliberate waiting or extended activities, use advance_time with activity and minutes; normal completed dialogue, investigation and interaction use engine defaults if no timed action occurred. Combat rounds and closed shops are timed by code. Use query_time for current authoritative clock after changes; do not invent timestamps.
 - Start combat when hostility becomes active using start_combat with enemies and relevant allies. Write a short opening paragraph, not combat results. Combat is UI-driven. After combat is resolved, use confirmed outcome details for the aftermath; XP is awarded only once for a real milestone.
 - Call open_shop for an actual merchant visit. The shop UI owns all purchase/sale transactions; do not separately modify currency or inventory for these transactions. After the shop closes, narrate the departure.
 - Use update_thread for quests and mysteries. Register significant off-screen NPC/faction goals with define_world_actor; revise them when intervention changes the situation, and cancel invalid scheduled developments before they become due. The clock automatically progresses actors and canonizes due outcomes. Do not schedule irreversible player effects or force player actions. Relationship tension is negative for allies and positive for rivals. Treat completed simulation events as canon. If the director plan includes a resolved skill check, honor the engine result and do not repeat it. Use apply_check_effect only for a real established temporary effect; do not grant arbitrary bonuses.
@@ -27,7 +27,8 @@ pub fn build_system_prompt(
     let time_str = time
         .map(|t| {
             format!(
-                "Current time: {} of Day {}, {} season.",
+                "Current time: {:02}:{:02} ({}) of Day {}, {} season.",
+                (t.elapsed_seconds%86400)/3600,(t.elapsed_seconds%3600)/60,
                 t.time_of_day.replace('_', " "),
                 t.current_day,
                 t.season

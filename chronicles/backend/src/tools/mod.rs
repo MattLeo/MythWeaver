@@ -59,8 +59,8 @@ fn shopping_tools() -> Vec<Value> { world_query_tools() }
 
 pub fn narrative_tools() -> Vec<Value>{
     vec![
-        tool("update_thread","Create or update a named quest or unresolved narrative thread.",json!({"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["open","resolved","failed"]}},"required":["title","description","status"]})),
-        tool("schedule_development","Schedule a plausible future off-screen world development for a campaign day. The future event is a plan, not yet canon.",json!({"type":"object","properties":{"due_day":{"type":"integer"},"description":{"type":"string"}},"required":["due_day","description"]})),
+        tool("update_thread","Create or update a named quest or unresolved narrative thread.",json!({"type":"object","properties":{"title":{"type":"string"},"description":{"type":"string"},"status":{"type":"string","enum":["open","resolved","failed"]},"deadline_day":{"type":"integer"},"deadline_minute":{"type":"integer","description":"Minute of day 0–1439, default midnight; omit deadline fields to keep existing deadline"}},"required":["title","description","status"]})),
+        tool("schedule_development","Schedule a plausible future off-screen world development for a campaign day. The future event is a plan, not yet canon.",json!({"type":"object","properties":{"due_day":{"type":"integer"},"minute_of_day":{"type":"integer","description":"0–1439, defaults to midnight"} ,"description":{"type":"string"}},"required":["due_day","description"]})),
         tool("surface_development","Mark a due development from context as surfaced after incorporating it into the scene. Use the exact ID.",json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
         tool("define_world_actor","Register an established NPC or faction with an autonomous goal. Its outcome becomes canon after duration days if sufficient resources remain. Never prescribe player actions or irreversible player effects.",json!({"type":"object","properties":{"kind":{"type":"string","enum":["npc","faction"]},"name":{"type":"string"},"npc_id":{"type":"string"},"goal":{"type":"string"},"outcome":{"type":"string"},"duration_days":{"type":"integer"},"resources":{"type":"integer"},"daily_cost":{"type":"integer"}},"required":["kind","name","goal","outcome","duration_days","resources","daily_cost"]})),
         tool("revise_world_goal","Revise a known actor's goal after an actual world change or player intervention. Resets progress; pause if the goal is blocked.",json!({"type":"object","properties":{"actor_id":{"type":"string"},"goal":{"type":"string"},"outcome":{"type":"string"},"duration_days":{"type":"integer"},"resources":{"type":"integer"},"daily_cost":{"type":"integer"},"status":{"type":"string","enum":["active","paused"]}},"required":["actor_id","goal","outcome","duration_days","resources","daily_cost","status"]})),
@@ -155,6 +155,8 @@ fn world_write_tools() -> Vec<Value> {
                     "description": { "type": "string" },
                     "connected_to": { "type": "string", "description": "ID of location to connect to" },
                     "travel_notes": { "type": "string" },
+                    "distance_meters": { "type": "integer", "description":"Measured route distance (1–160000 meters)" },
+                    "terrain": {"type":"string","enum":["normal","difficult"]},
                     "notes": { "type": "string" }
                 },
                 "required": ["name", "location_type", "description"]
@@ -223,8 +225,9 @@ fn world_mutation_tools() -> Vec<Value> {
                 "required": ["location_id"]
             })
         ),
+        tool("set_travel_route","Establish or update a known direct route distance and terrain between two existing locations. Use plausible distance supported by the world. Walking speed is 4800 m/hour, difficult terrain halves speed.",json!({"type":"object","properties":{"from_location":{"type":"string"},"to_location":{"type":"string"},"distance_meters":{"type":"integer"},"terrain":{"type":"string","enum":["normal","difficult"]}},"required":["from_location","to_location","distance_meters","terrain"]})),
         tool("move_player",
-            "Move the player to a location. Must call create_location first if it does not exist.",
+            "Move the player to a location; time is charged automatically using the route. Initial placement and staying at the same location cost no time. Do not separately advance time for travel.",
             json!({
                 "type": "object",
                 "properties": {
@@ -513,14 +516,16 @@ fn ability_tools() -> Vec<Value> {
 fn time_tools() -> Vec<Value> {
     vec![
         tool("advance_time",
-            "Advance time. Use for travel or elapsed time, never with rest (rest advances time itself).",
+            "Advance game time for explicit waiting or extended activities, not travel, rest, combat or shopping (those are timed automatically). Ordinary dialogue and investigation have default engine durations. Provide minutes and activity.",
             json!({
                 "type": "object",
                 "properties": {
-                    "steps": { "type": "integer" },
+                    "minutes": { "type": "integer", "description":"Positive elapsed minutes; waiting max 1440; investigation max 120; dialogue/interaction max 60; other max 240" },
+                    "activity": {"type":"string","enum":["waiting","investigation","dialogue","interaction","other"]},
+                    "steps": {"type":"integer","description":"Deprecated legacy checkpoint format only; do not use for new calls"},
                     "reason": { "type": "string" }
                 },
-                "required": ["steps", "reason"]
+                "required": ["reason"]
             })
         ),
     ]

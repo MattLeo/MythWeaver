@@ -143,7 +143,7 @@ Effect consumption and the stored result are committed together.
   optional rule, or spell. Live provider and gameplay testing are still needed.
 
 Run `cargo test` from `chronicles/backend` with `DATABASE_URL` pointing to a
-SQLite database initialized with migrations 001, 005, 006 and 007 (SQLx checks
+SQLite database initialized with migrations 001, 005, 006, 007 and 008 (SQLx checks
 existing query macros at compile time). CI creates this database automatically.
 Run `npm ci && npm run build` from `chronicles/frontend`.
 
@@ -181,3 +181,42 @@ semantic recall and faction simulator.
   with durable resumable checkpoints. No database transaction spans a model
   request or player dice animation. Explicitly abandoning an unfinished turn
   does not undo earlier committed actions.
+
+### Precise campaign clock (migration 008)
+
+The authoritative elapsed time is seconds since Day 1 00:00, starting at
+08:00. Day, period and season are persisted projections; the sidebar shows
+HH:MM. The game is paused between actions and while offline. Existing saves
+are backed up and their old time labels mapped to representative same-day
+times; existing consequence/job timestamps are converted as well. A season
+lasts 90 complete days (a 360-day cycle).
+
+- Normal completed dialogue, investigation and interaction cost 2, 10 and
+  5 minutes respectively; other unclassified exploration costs one minute.
+  These are defaults, applied only when the turn has no successful explicit
+  time-consuming tool; combat/shop aftermath messages are excluded.
+  The default cost commits with the final response; developments triggered
+  by that cost are available in the resulting state and next scene packet.
+- Explicit waits and extended activity use bounded minute estimates. Old
+  queued step requests are supported at three hours per legacy step. The
+  engine rejects repeated explicit advances within a turn.
+- A short rest costs one hour, a long rest eight hours. Rest resource
+  changes and elapsed time commit together. A completed shopping visit costs
+  ten minutes at close. Each completed combat round costs six seconds, with
+  clock and round advancement in one transaction; unfinished rounds are not
+  charged. The combat system's other API mutations retain their old boundaries.
+- Travel uses persisted direct-route distances and terrain (4,800 meters/hour
+  normal, half speed on difficult terrain, rounded up to a whole minute).
+  Unknown routes use a 400-meter local default; set a longer route explicitly
+  before travel. First placement and moving to the current location cost zero.
+  Routes do not yet model multi-leg pathfinding, travel fatigue or overnight
+  breaks. The model still establishes fictional distances; the engine computes
+  duration.
+- The scheduler processes due off-screen developments at precise timestamps
+  (day + minute-of-day), daily autonomous goals, consequence activation and
+  expiration, and optional quest deadlines. A deadline is authoritative when
+  attached to an open quest; it fails when the clock reaches it. Large jumps
+  process due events on the next scheduler tick; there is no full per-second
+  simulation. Pending temporary check effects still use campaign-day expiry.
+- NPC daily routines, shop opening hours, weather and encounter interruptions
+  are future features enabled by the clock, not implemented by this migration.

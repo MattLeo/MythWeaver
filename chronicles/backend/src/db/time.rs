@@ -36,70 +36,131 @@ pub async fn get_campaign_time_on(pool: &mut sqlx::SqliteConnection, campaign_id
     .await?)
 }
 
-pub async fn advance_time(
-    pool: &SqlitePool,
-    campaign_id: &str,
-    steps: i64,
-    reason: &str,
-) -> Result<CampaignTime> {
-    let mut tx = pool.begin().await?;
-    let value = advance_time_on(&mut *tx, campaign_id, steps, reason).await?;
-    tx.commit().await?;
-    Ok(value)
+pub const DAY_SECONDS:i64=86_400;
+pub const MAX_ADVANCE_SECONDS:i64=30*DAY_SECONDS;
+pub const SHORT_REST_SECONDS:i64=3_600;
+pub const LONG_REST_SECONDS:i64=28_800;
+pub const COMBAT_ROUND_SECONDS:i64=6;
+pub const SHOP_VISIT_SECONDS:i64=600;
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct ClockParts {
+    pub day:i64,pub hour:i64,pub minute:i64,pub second:i64,pub period:&'static str,pub season:&'static str,
+}
+pub fn parts(elapsed:i64)->ClockParts{
+    let day=elapsed/DAY_SECONDS+1;
+    let hour=(elapsed%DAY_SECONDS)/3600;
+    let minute=(elapsed%3600)/60;
+    let second=elapsed%60;
+    let period=match hour {5..=6=>"dawn",7..=10=>"morning",11..=13=>"midday",14..=16=>"afternoon",17..=18=>"dusk",19..=20=>"evening",21..=22=>"night",_=>"deep_night"};
+    let season=["spring","summer","autumn","winter"][((day-1)/90%4) as usize];
+    ClockParts{day,hour,minute,second,period,season}
+}
+/// Validate model-proposed durations. Legacy queued steps remain readable,
+/// but new activity estimates are bounded by type.
+pub fn activity_seconds(args:&serde_json::Value)->Result<i64>{
+    if let Some(minutes)=args["minutes"].as_i64(){
+        anyhow::ensure!(args.get("steps").is_none(),"Specify minutes or legacy steps, not both");
+        let limit=match args["activity"].as_str(){
+            Some("waiting")=>1440,Some("investigation")=>120,Some("dialogue"|"interaction")=>60,Some("other")=>240,
+            _=>anyhow::bail!("Specify a supported activity"),
+        };
+        anyhow::ensure!((1..=limit).contains(&minutes),"Activity duration out of range");
+        Ok(minutes*60)
+    }else{
+        let steps=args["steps"].as_i64().ok_or_else(||anyhow::anyhow!("Elapsed minutes required"))?;
+        anyhow::ensure!((1..=80).contains(&steps),"Legacy steps out of range");
+        Ok(steps*10_800)
+    }
+}
+pub async fn set_route_on(conn:&mut sqlx::SqliteConnection,cid:&str,from:&str,to:&str,distance:i64,terrain:&str)->Result<()>{
+    anyhow::ensure!(from!=to,"Route endpoints must differ");
+    travel_seconds(distance,terrain)?;
+    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM locations WHERE campaign_id=? AND id IN (?,?)").bind(cid).bind(from).bind(to).fetch_one(&mut *conn).await?;
+    anyhow::ensure!(count==2,"Unknown or foreign route endpoints");
+    let n=sqlx::query("UPDATE location_connections SET distance_meters=?,terrain=? WHERE campaign_id=? AND ((from_location=? AND to_location=?) OR (from_location=? AND to_location=?)) AND is_hidden=0")
+        .bind(distance).bind(terrain).bind(cid).bind(from).bind(to).bind(to).bind(from).execute(&mut *conn).await?.rows_affected();
+    if n==0{
+        sqlx::query("INSERT INTO location_connections(id,campaign_id,from_location,to_location,distance_meters,terrain) VALUES(?,?,?,?,?,?)")
+            .bind(Uuid::new_v4().to_string()).bind(cid).bind(from).bind(to).bind(distance).bind(terrain).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+/// Exact game timestamp for an explicitly scheduled date.
+pub fn timestamp(day:i64,minute:i64)->Result<i64>{
+    anyhow::ensure!(day>=1 && (0..1440).contains(&minute),"Invalid calendar date/time");
+    (day-1).checked_mul(DAY_SECONDS).and_then(|s|s.checked_add(minute*60)).ok_or_else(||anyhow::anyhow!("Calendar date overflow"))
+}
+/// A fixed walking speed of 4,800 m/hour. Difficult terrain halves speed.
+pub fn travel_seconds(distance:i64,terrain:&str)->Result<i64>{
+    anyhow::ensure!((1..=160_000).contains(&distance),"Route distance out of range");
+    let factor=match terrain {"normal"=>1,"difficult"=>2,_=>anyhow::bail!("Unknown terrain")};
+    Ok((distance*factor+79)/80*60)
+}
+pub async fn travel_duration_on(conn:&mut sqlx::SqliteConnection,cid:&str,from:Option<&str>,to:&str)->Result<i64>{
+    let Some(from)=from else{return Ok(0)};
+    if from==to{return Ok(0)}
+    let route:Option<(Option<i64>,String)>=sqlx::query_as("SELECT distance_meters,terrain FROM location_connections WHERE campaign_id=? AND ((from_location=? AND to_location=?) OR (from_location=? AND to_location=?)) AND is_hidden=0 ORDER BY distance_meters IS NULL,id LIMIT 1")
+        .bind(cid).bind(from).bind(to).bind(to).bind(from).fetch_optional(&mut *conn).await?;
+    let (distance,terrain)=route.unwrap_or((None,"normal".into()));
+    travel_seconds(distance.unwrap_or(400),&terrain)
+}
+/// Only callers in a game-action transaction may write the clock. The day,
+/// period and season are projections of the authoritative absolute timestamp.
+pub async fn advance_seconds_on(conn:&mut sqlx::SqliteConnection,cid:&str,seconds:i64,reason:&str)->Result<CampaignTime>{
+    anyhow::ensure!((1..=MAX_ADVANCE_SECONDS).contains(&seconds),"Elapsed duration out of range");
+    let current=get_campaign_time_on(conn,cid).await?.ok_or_else(||anyhow::anyhow!("No campaign clock"))?;
+    let elapsed=current.elapsed_seconds.checked_add(seconds).ok_or_else(||anyhow::anyhow!("Campaign clock overflow"))?;
+    let p=parts(elapsed);
+    // Initialize simulation at the pre-advance date for newly created campaigns.
+    sqlx::query("INSERT OR IGNORE INTO world_clock(campaign_id,last_day) VALUES(?,?)").bind(cid).bind(current.current_day).execute(&mut *conn).await?;
+    let n=sqlx::query("UPDATE campaign_time SET elapsed_seconds=?,current_day=?,time_of_day=?,season=?,updated_at=datetime('now') WHERE campaign_id=? AND elapsed_seconds=?")
+        .bind(elapsed).bind(p.day).bind(p.period).bind(p.season).bind(cid).bind(current.elapsed_seconds).execute(&mut *conn).await?.rows_affected();
+    anyhow::ensure!(n==1,"Campaign clock changed concurrently");
+    tracing::info!("Advanced {} seconds ({}), day {} {:02}:{:02}",seconds,reason,p.day,p.hour,p.minute);
+    get_campaign_time_on(conn,cid).await?.ok_or_else(||anyhow::anyhow!("Campaign clock missing"))
+}
+/// Single scheduler entrypoint, used by AI tools, autonomous world processing,
+/// combat and shop handlers. All effects commit with the triggering action.
+pub async fn tick_on(conn:&mut sqlx::SqliteConnection,cid:&str,source:&str)->Result<Vec<serde_json::Value>>{
+    let mut events=crate::llm::simulation::tick(conn,cid,source).await?;
+    crate::llm::consequences::tick(conn,cid,source).await?;
+    let Some(t)=get_campaign_time_on(conn,cid).await? else{return Ok(events)};
+    let expired:Vec<(String,String)>=sqlx::query_as("UPDATE narrative_threads SET status='failed' WHERE campaign_id=? AND status='open' AND deadline_seconds IS NOT NULL AND deadline_seconds<=? RETURNING id,title")
+        .bind(cid).bind(t.elapsed_seconds).fetch_all(&mut *conn).await?;
+    for (id,title) in expired {
+        let v=serde_json::json!({"thread_id":id,"title":title,"deadline_expired":true});
+        sqlx::query("INSERT INTO campaign_events(campaign_id,turn_id,event_type,payload) VALUES(?,?,'quest_deadline_expired',?)").bind(cid).bind(source).bind(v.to_string()).execute(&mut *conn).await?;
+        events.push(v);
+    }
+    Ok(events)
+}
+pub async fn advance_and_tick_on(conn:&mut sqlx::SqliteConnection,cid:&str,source:&str,seconds:i64,reason:&str)->Result<(CampaignTime,Vec<serde_json::Value>)>{
+    let time=advance_seconds_on(conn,cid,seconds,reason).await?;
+    let events=tick_on(conn,cid,source).await?;
+    sqlx::query("INSERT INTO campaign_events(campaign_id,turn_id,event_type,payload) VALUES(?,?,'clock_advanced',?)")
+        .bind(cid).bind(source).bind(serde_json::json!({"seconds":seconds,"reason":reason,"elapsed_seconds":time.elapsed_seconds}).to_string()).execute(&mut *conn).await?;
+    Ok((time,events))
 }
 
-pub async fn advance_time_on(
-    pool: &mut sqlx::SqliteConnection,
-    campaign_id: &str,
-    steps: i64,
-    reason: &str,
-) -> Result<CampaignTime> {
-    let current = get_campaign_time_on(pool, campaign_id).await?
-        .ok_or_else(|| anyhow::anyhow!("No time record for campaign"))?;
-
-    let time_of_day_order = [
-        "dawn", "morning", "midday", "afternoon",
-        "dusk", "evening", "night", "deep_night"
-    ];
-
-    let current_idx = time_of_day_order
-        .iter()
-        .position(|&t| t == current.time_of_day)
-        .unwrap_or(1);
-
-    let total_steps = current_idx as i64 + steps;
-    let new_idx = (total_steps % 8) as usize;
-    let days_passed = total_steps / 8;
-    let new_day = current.current_day + days_passed;
-    let new_time = time_of_day_order[new_idx];
-
-    // Advance season every 90 days
-    let new_season = match (new_day / 90) % 4 {
-        0 => "spring",
-        1 => "summer",
-        2 => "autumn",
-        _ => "winter",
-    };
-
-    tracing::info!("Time advanced by {} steps ({}): Day {} {}", steps, reason, new_day, new_time);
-
-    sqlx::query(
-        "UPDATE campaign_time SET
-            time_of_day = ?,
-            current_day = ?,
-            season = ?,
-            updated_at = datetime('now')
-         WHERE campaign_id = ?"
-    )
-    .bind(new_time)
-    .bind(new_day)
-    .bind(new_season)
-    .bind(campaign_id)
-    .execute(&mut *pool)
-    .await?;
-
-    get_campaign_time_on(pool, campaign_id).await?
-        .ok_or_else(|| anyhow::anyhow!("Failed to get updated time"))
+#[cfg(test)] mod clock_tests {
+    use super::*;
+    #[test] fn boundaries(){
+        assert_eq!(parts(86_399).day,1);
+        assert_eq!(parts(86_400).day,2);
+        assert_eq!(parts(90*DAY_SECONDS).season,"summer");
+        assert_eq!(parts(89*DAY_SECONDS).season,"spring");
+        assert_eq!(parts(360*DAY_SECONDS).season,"spring");
+        assert_eq!(parts(28_800).period,"morning");
+        assert_eq!(timestamp(2,480).unwrap(),115_200);
+        assert!(timestamp(0,0).is_err());
+    }
+    #[test] fn walking(){
+        assert_eq!(travel_seconds(4800,"normal").unwrap(),3600);
+        assert_eq!(travel_seconds(4800,"difficult").unwrap(),7200);
+        assert_eq!(travel_seconds(400,"normal").unwrap(),300);
+        assert!(travel_seconds(0,"normal").is_err());
+    }
 }
 
 // ─── Events ───────────────────────────────────────────────────────────────────
