@@ -116,7 +116,26 @@ impl LlmClient {
             }
         };
         let status=response.status();
-        if !status.is_success(){return Err(anyhow!("LLM provider returned HTTP {}",status));}
+        if !status.is_success(){
+            // Keep the public turn error generic; record only a bounded diagnostic
+            // locally, never the request payload, headers, or full response body.
+            let request_id=response.headers().get("request-id")
+                .or_else(||response.headers().get("x-request-id"))
+                .and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
+            let detail=match response.json::<Value>().await {
+                Ok(body)=>provider_error_detail(&body,&self.api_key),
+                Err(_)=>"No structured error message returned".to_string(),
+            };
+            let provider=match &self.provider {
+                Provider::Anthropic=>"anthropic",
+                Provider::Compatible{..}=>"openai-compatible",
+                Provider::Fake=>"fake",
+            };
+            tracing::warn!(provider,model=%self.model,status=%status,
+                request_id=%request_id,tool_count=tools.len(),detail=%detail,
+                "LLM request rejected");
+            return Err(anyhow!("LLM provider returned HTTP {} (see backend terminal for details)",status));
+        }
         let body:Value=response.json().await?;
         let completion=match &self.provider {
             Provider::Fake=>unreachable!(),
@@ -140,6 +159,18 @@ impl LlmClient {
     }
 }
 
+
+// Extract only the conventional error message and redact the configured key.
+// Providers may include user-supplied text in errors; never log their full body.
+fn provider_error_detail(body:&Value,key:&str)->String{
+    let msg=body.pointer("/error/message").and_then(Value::as_str)
+        .or_else(||body.get("message").and_then(Value::as_str))
+        .or_else(||body.get("error").and_then(Value::as_str))
+        .unwrap_or("No structured error message returned");
+    let msg=if key.is_empty(){msg.to_owned()}else{msg.replace(key,"[REDACTED]")};
+    msg.chars().filter(|c|!c.is_control()).take(1000).collect()
+}
+
 // Offline predictable fixture for smoke tests; not intended as a storyteller.
 fn fake_completion(rules:&str,messages:&[ChatMessage])->Completion {
     let text=if rules.contains("non-mutating D&D director"){
@@ -157,4 +188,15 @@ fn fake_completion(rules:&str,messages:&[ChatMessage])->Completion {
 #[cfg(test)] mod fake_tests {
     use super::*;
     #[test] fn offline_roles(){let r=fake_completion("non-mutating D&D director",&[]);assert!(serde_json::from_str::<Value>(&r.text()).is_ok());assert_eq!(fake_completion("background chronicler",&[]).text(),r#"{"facts":[],"consequences":[]}"#);}
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn provider_errors_redact_key_and_bound_message(){
+        assert_eq!(provider_error_detail(&json!({"error":{"message":"Invalid secret-key\n"}}),"secret-key"),"Invalid [REDACTED]");
+        assert_eq!(provider_error_detail(&json!({"error":{"message":"x".repeat(1500)}}),""), "x".repeat(1000));
+        assert_eq!(provider_error_detail(&json!({"unrelated":"private"}),""),"No structured error message returned");
+    }
 }
